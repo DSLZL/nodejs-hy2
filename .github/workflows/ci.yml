@@ -47,6 +47,7 @@ jobs:
           # keep CI deterministic: no sysctl writes, no network speedtest
           SYSCTL_TUNE: "0"
           SPEEDTEST: "0"
+          WARP_ENABLE: "0"
         run: |
           set -euo pipefail
 
@@ -103,7 +104,7 @@ jobs:
           done
           [ "$CODE" = "200" ] || { echo "exact path returned $CODE"; cat /tmp/start.log; exit 1; }
 
-          # only Hysteria2, no Tuic / VLESS
+          # only Hysteria2 nodes, no Tuic / VLESS (WARP disabled in CI)
           [ "$(grep -c '^hysteria2://' /tmp/sub.txt)" = "1" ] || { echo "unexpected node count"; cat /tmp/sub.txt; exit 1; }
           ! grep -qiE 'vless|tuic' /tmp/sub.txt
 
@@ -152,7 +153,7 @@ jobs:
 
           # masquerade can be disabled
           rm -rf .npm; KEEP_SUB=$(cat .subpath)
-          MASQUERADE_URL= HY2_PORT=3001 bash start.sh > /tmp/start2.log 2>&1 &
+          MASQUERADE_URL= HY2_PORT=3001 WARP_ENABLE=0 bash start.sh > /tmp/start2.log 2>&1 &
           START2_PID=$!
           for i in $(seq 1 60); do
             [ -f .npm/config.json ] && grep -q "原始订阅地址" /tmp/start2.log && break

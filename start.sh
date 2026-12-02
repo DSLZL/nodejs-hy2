@@ -5,6 +5,8 @@ set -e
 cleanup() {
     [ -n "$HTTP_PID" ] && kill "$HTTP_PID" 2>/dev/null || true
     [ -n "$SB_PID" ] && kill "$SB_PID" 2>/dev/null || true
+    [ -f "${FILE_PATH:-}/warp-pid" ] && kill "$(cat "$FILE_PATH/warp-pid")" 2>/dev/null || true
+    [ -n "$WARP_WATCHDOG_PID" ] && kill "$WARP_WATCHDOG_PID" 2>/dev/null || true
 }
 trap cleanup EXIT TERM INT
 
@@ -51,6 +53,98 @@ CERT_PATH_CFG="${CERT_PATH:-}"
 KEY_PATH_CFG="${KEY_PATH:-}"
 UP_MBPS_CFG="${UP_MBPS:-}"
 DOWN_MBPS_CFG="${DOWN_MBPS:-}"
+
+# 4. WARP 出口 (usque / MicroWARP 同款 MASQUE L4 SOCKS)
+WARP_ENABLE="${WARP_ENABLE:-1}"          # 1=启动第二条走 WARP 出口的节点
+WARP_PORT="${WARP_PORT:-}"               # 本地 SOCKS 监听端口 (空=自动选)
+WARP_NODE_NAME="${WARP_NODE_NAME:-WARP-HY2}"
+DIRECT_NODE_NAME="${DIRECT_NODE_NAME:-HY2}"
+USQUE_VERSION="${USQUE_VERSION:-4.2.1}"
+USQUE_MIRROR="${USQUE_MIRROR:-}"         # 覆盖 usque 下载地址 (zip)
+WARP_HEALTH_INTERVAL="${WARP_HEALTH_INTERVAL:-30}"
+WARP_HEALTH_FAILURES="${WARP_HEALTH_FAILURES:-3}"
+
+# ================== WARP 出口 (usque l4-socks) ==================
+WARP_PID=""
+
+download_usque() {
+    if [ -x "$USQUE_FILE" ]; then return 0; fi
+    echo "[WARP] 下载 usque ${USQUE_VERSION} (${SB_ARCH})..."
+    local archive="${FILE_PATH}/usque.zip"
+    if [ -n "$USQUE_MIRROR" ]; then
+        curl -L -sS --max-time 120 -o "$archive" "$USQUE_MIRROR" || { echo "[WARP] usque 下载失败"; return 1; }
+    else
+        curl -L -sS --max-time 120 -o "$archive" \
+            "https://github.com/Diniboy1123/usque/releases/download/v${USQUE_VERSION}/usque_${USQUE_VERSION}_linux_${SB_ARCH}.zip" \
+            || { echo "[WARP] usque 下载失败"; return 1; }
+    fi
+    if ! (cd "$FILE_PATH" && unzip -oq usque.zip); then
+        echo "[WARP] usque 解压失败 (需要 unzip)"
+        return 1
+    fi
+    local bin
+    bin=$(find "$FILE_PATH" -maxdepth 2 -type f -name usque | head -1)
+    [ -z "$bin" ] && { echo "[WARP] 压缩包中未找到 usque"; return 1; }
+    mv -f "$bin" "$USQUE_FILE"
+    chmod +x "$USQUE_FILE"
+    rm -f "$archive"
+    echo "[WARP] usque 就绪"
+}
+
+start_warp() {
+    [ "$WARP_ENABLE" = "1" ] || { echo "[WARP] 已关闭"; return 0; }
+    if ! download_usque; then
+        echo "[WARP] 不可用，仅提供直连节点"
+        return 0
+    fi
+
+    # 首次注册 (凭证持久化在 .npm/usque-config.json)
+    if [ ! -s "$USQUE_CONFIG" ]; then
+        echo "[WARP] 首次注册 WARP 设备..."
+        if ! NO_PROXY= "$USQUE_FILE" register -c "$USQUE_CONFIG" -n "nodejs-hy2" >/dev/null 2>&1; then
+            echo "[WARP] 注册失败 (可能被限流)，仅提供直连节点"
+            return 0
+        fi
+    fi
+
+    [ -n "$WARP_SOCKS_PORT" ] || WARP_SOCKS_PORT="${WARP_PORT:-$(find_available_port 1080 "$HY2_PORT")}"
+    echo "$WARP_SOCKS_PORT" > "$WARP_SOCKS_PORT_FILE"
+    echo "[WARP] 启动 MASQUE L4 SOCKS (127.0.0.1:${WARP_SOCKS_PORT})..."
+    NO_PROXY= "$USQUE_FILE" l4-socks -c "$USQUE_CONFIG" -b 127.0.0.1 -p "$WARP_SOCKS_PORT" \
+        > "${FILE_PATH}/warp.log" 2>&1 &
+    WARP_PID=$!
+    echo "$WARP_PID" > "${FILE_PATH}/warp-pid"
+
+    # 等待 SOCKS 监听可用 (最多 30 秒)
+    local i
+    for i in $(seq 1 30); do
+        if warp_healthy; then
+            echo "[WARP] 已就绪 PID: $WARP_PID"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "[WARP] 启动超时，仅提供直连节点"
+    stop_warp
+}
+
+warp_healthy() {
+    if [ -z "$WARP_PID" ] || ! kill -0 "$WARP_PID" 2>/dev/null; then return 1; fi
+    # 与 microwarp 的 healthcheck 相同：经 SOCKS 访问 Cloudflare trace
+    curl -fsS --noproxy '' --connect-timeout 3 --max-time 6 \
+        -x "socks5://127.0.0.1:${WARP_SOCKS_PORT}" \
+        https://cloudflare.com/cdn-cgi/trace >/dev/null 2>&1
+}
+
+stop_warp() {
+    if [ -n "$WARP_PID" ]; then
+        kill -TERM "$WARP_PID" 2>/dev/null || true
+        sleep 1
+        kill -KILL "$WARP_PID" 2>/dev/null || true
+        WARP_PID=""
+        rm -f "${FILE_PATH}/warp-pid"
+    fi
+}
 
 # ================== 端口自动检测 ==================
 # 检查端口是否被占用 (TCP)
@@ -106,12 +200,19 @@ else
 fi
 echo "[端口] 确认 Hy2/Web 端口: $HY2_PORT"
 
+# WARP SOCKS 端口：默认 1080 起，避开 HY2_PORT
+WARP_SOCKS_PORT="${WARP_PORT:-$(find_available_port 1080 "$HY2_PORT")}"
+export WARP_SOCKS_PORT
+
 # ================== 切换到脚本目录 ==================
 cd "$(dirname "$0")"
 export FILE_PATH="${PWD}/.npm"
 SUB_PATH_FILE="${PWD}/.subpath"
 
 mkdir -p "$FILE_PATH"
+USQUE_FILE="${FILE_PATH}/usque"
+USQUE_CONFIG="${FILE_PATH}/usque-config.json"
+WARP_SOCKS_PORT_FILE="${FILE_PATH}/warp-port"
 
 # ================== BBR 与 sysctl 调优 ==================
 tune_network() {
@@ -260,6 +361,16 @@ PUBLIC_IP=$(curl -s --max-time 5 ipv4.ip.sb || curl -s --max-time 5 api.ipify.or
 echo "[网络] 公网 IP: $PUBLIC_IP"
 
 # ================== UUID ==================
+gen_uuid() {
+    if [ -r /proc/sys/kernel/random/uuid ]; then
+        cat /proc/sys/kernel/random/uuid
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 16 | sed -E 's/(.{8})(.{4})(.{4})(.{4})(.{12})/\1-\2-\3-\4-\5/'
+    else
+        od -An -tx1 -N16 /dev/urandom | tr -d ' \n'
+    fi
+}
+
 UUID_FILE="${FILE_PATH}/uuid.txt"
 if [ -n "$UUID" ]; then
     echo "[UUID] 使用环境变量预设 UUID"
@@ -267,10 +378,19 @@ if [ -n "$UUID" ]; then
 elif [ -f "$UUID_FILE" ]; then
     UUID=$(cat "$UUID_FILE")
 else
-    UUID=$(cat /proc/sys/kernel/random/uuid)
+    UUID=$(gen_uuid)
     echo "$UUID" > "$UUID_FILE"
 fi
 echo "[UUID] $UUID"
+
+# WARP 节点的独立密码 (持久化，避免重启后客户端失效)
+WARP_UUID_FILE="${FILE_PATH}/warp-uuid.txt"
+if [ -f "$WARP_UUID_FILE" ]; then
+    WARP_UUID=$(cat "$WARP_UUID_FILE")
+else
+    WARP_UUID=$(gen_uuid)
+    echo "$WARP_UUID" > "$WARP_UUID_FILE"
+fi
 
 # ================== 架构检测 & 下载 ==================
 # sing-box 固定版本，来自官方 release；SB_MIRROR 可覆盖为镜像的 tar.gz 地址
@@ -376,9 +496,38 @@ if [ "$ECH_ENABLE" = "1" ]; then
     fi
 fi
 
+# ================== WARP 出口启动 ==================
+start_warp
+
+# 健康检查：usque 会偶发卡死，连续失败后自动重启
+if [ -n "$WARP_PID" ]; then
+    MAIN_PID=$$
+    (
+        while kill -0 "$MAIN_PID" 2>/dev/null; do
+            sleep "$WARP_HEALTH_INTERVAL"
+            if [ -z "$WARP_PID" ] || ! kill -0 "$WARP_PID" 2>/dev/null; then
+                echo "[WARP] usque 已退出，重启..."
+                WARP_PID=""
+                start_warp
+                continue
+            fi
+            if warp_healthy; then
+                continue
+            fi
+            echo "[WARP] 健康检查失败，重启 usque..."
+            stop_warp
+            start_warp
+        done
+    ) &
+    WARP_WATCHDOG_PID=$!
+fi
+
 # ================== 生成订阅 ==================
 generate_sub() {
-    echo "hysteria2://${UUID}@${PUBLIC_IP}:${HY2_PORT}/?sni=${SNI_DOMAIN}&insecure=1#Hysteria2-Node" > "${FILE_PATH}/sub.txt"
+    echo "hysteria2://${UUID}@${PUBLIC_IP}:${HY2_PORT}/?sni=${SNI_DOMAIN}&insecure=1#${DIRECT_NODE_NAME}" > "${FILE_PATH}/sub.txt"
+    if [ -n "$WARP_PID" ]; then
+        echo "hysteria2://${WARP_UUID}@${PUBLIC_IP}:${HY2_PORT}/?sni=${SNI_DOMAIN}&insecure=1#${WARP_NODE_NAME}" >> "${FILE_PATH}/sub.txt"
+    fi
     cat > "${FILE_PATH}/clash.yaml" <<CLASHEOF
 port: 7890
 socks-port: 7891
@@ -387,19 +536,21 @@ mode: rule
 log-level: info
 
 proxies:
-  - name: Hysteria2-Node
+  - name: ${DIRECT_NODE_NAME}
     type: hysteria2
     server: ${PUBLIC_IP}
     port: ${HY2_PORT}
     password: ${UUID}
     sni: ${SNI_DOMAIN}
     skip-cert-verify: true
+$( [ -n "$WARP_PID" ] && printf '  - name: %s\n    type: hysteria2\n    server: %s\n    port: %s\n    password: %s\n    sni: %s\n    skip-cert-verify: true\n' "$WARP_NODE_NAME" "$PUBLIC_IP" "$HY2_PORT" "$WARP_UUID" "$SNI_DOMAIN" )
 
 proxy-groups:
   - name: Proxy
     type: select
     proxies:
-      - Hysteria2-Node
+      - ${DIRECT_NODE_NAME}
+$( [ -n "$WARP_PID" ] && echo "      - ${WARP_NODE_NAME}" )
       - DIRECT
 
 rules:
@@ -533,6 +684,26 @@ MASQUERADE_JSON=""
 ECH_JSON=""
 [ "$ECH_ENABLED" = "1" ] && ECH_JSON="\"ech\": {\"enabled\": true, \"key_path\": \"${ECH_KEY_FILE}\"},"
 
+# 用户列表：直连节点始终存在；WARP 节点可用时追加独立密码
+HY2_USERS="{\"name\": \"direct\", \"password\": \"${UUID}\"}"
+if [ -n "$WARP_PID" ]; then
+    HY2_USERS="${HY2_USERS}, {\"name\": \"warp\", \"password\": \"${WARP_UUID}\"}"
+fi
+
+# 出口与路由：warp 用户走本地 SOCKS (usque)，其余直连
+OUTBOUNDS_JSON='{"type": "direct", "tag": "direct"}'
+ROUTE_JSON=""
+if [ -n "$WARP_PID" ]; then
+    OUTBOUNDS_JSON='{"type": "direct", "tag": "direct"},
+        {"type": "socks", "tag": "warp-out", "server": "127.0.0.1", "server_port": '"${WARP_SOCKS_PORT}"', "version": "5"}'
+    ROUTE_JSON='"route": {
+        "rules": [
+            {"auth_user": ["warp"], "outbound": "warp-out"}
+        ],
+        "final": "direct"
+    },'
+fi
+
 cat > "${FILE_PATH}/config.json" <<CFGEOF
 {
     "log": {"level": "warn"},
@@ -543,7 +714,7 @@ cat > "${FILE_PATH}/config.json" <<CFGEOF
             "listen": "::",
             "listen_port": ${HY2_PORT},
 ${BW_JSON}
-            "users": [{"password": "${UUID}"}],
+            "users": [${HY2_USERS}],
             ${MASQUERADE_JSON}
             "tls": {
                 "enabled": true,
@@ -554,7 +725,8 @@ ${BW_JSON}
             }
         }
     ],
-    "outbounds": [{"type": "direct", "tag": "direct"}]
+    ${ROUTE_JSON}
+    "outbounds": [${OUTBOUNDS_JSON}]
 }
 CFGEOF
 echo "[CONFIG] 配置已生成"
@@ -586,6 +758,7 @@ echo "Clash订阅地址   : $CLASH_URL"
 echo "Http订阅端口    : $HY2_PORT (TCP)"
 echo "UDP服务端口     : $HY2_PORT (UDP) [协议: HY2]"
 echo "订阅路径来源    : $( [ -f "$SUB_PATH_FILE" ] && echo "随机 (保存于 .subpath)" || echo "SUB_PATH 环境变量" )"
+echo "WARP 出口       : $( [ -n "$WARP_PID" ] && echo "已启用 (127.0.0.1:${WARP_SOCKS_PORT})" || echo "未启用" )"
 echo ""
 echo "--- 节点详情 ---"
 echo "UUID            : $UUID"

@@ -83,6 +83,11 @@ The script loads `.env` from the current directory or reads system environment v
 | `MASQUERADE_URL` | `https://gateway.icloud.com` | Target reverse-proxied on auth failure; empty disables it and returns 404. |
 | `ECH` | `0` | Enable ECH; only effective with a real domain certificate. |
 | `CERT_PATH` / `KEY_PATH` | (empty) | Real certificate and key paths; disables the self-signed cert. |
+| `WARP_ENABLE` | `1` | Start the WARP second egress (usque MASQUE); the subscription adds a WARP node. |
+| `WARP_PORT` | (auto) | Local SOCKS port for WARP, auto-picked from 1080. |
+| `DIRECT_NODE_NAME` / `WARP_NODE_NAME` | `HY2` / `WARP-HY2` | Node names in the subscription. |
+| `USQUE_VERSION` / `USQUE_MIRROR` | `4.2.1` / (empty) | usque version or a zip mirror URL. |
+| `WARP_HEALTH_INTERVAL` / `WARP_HEALTH_FAILURES` | `30` / `3` | Health-check interval and failure threshold before restarting usque. |
 
 Removed variables: `UDP_TYPE`, `ARGO_TOKEN`, `ARGO_DOMAIN`, `CFIP`, `ARGO_PORT`. They are ignored with a log notice.
 
@@ -94,6 +99,17 @@ Removed variables: `UDP_TYPE`, `ARGO_TOKEN`, `ARGO_DOMAIN`, `CFIP`, `ARGO_PORT`.
 - **masquerade**: failed auth requests are reverse-proxied to `MASQUERADE_URL`, so probes see a real site instead of a 404.
 - **SNI**: both the subscription `sni` and the self-signed cert CN come from `SNI`. Delete `.npm/cert.pem` and `.npm/private.key` after changing it.
 - **ECH**: enabled only when `CERT_PATH`/`KEY_PATH` point to a real certificate and `ECH=1`; with a self-signed cert it is skipped with a log message. The key comes from `sing-box generate ech-keypair` and is stored in `.npm/ech.key`.
+
+## WARP Second Egress
+
+A second Hysteria2 node routed through Cloudflare WARP is started by default (same port, separate password):
+
+- Uses [usque](https://github.com/Diniboy1123/usque) `l4-socks`, matching MicroWARP's MASQUE path; no root, no Docker.
+- sing-box routes by Hysteria2 user: the `warp` user goes through the local SOCKS egress, everything else is direct.
+- usque registers once and persists `.npm/usque-config.json`; keep it to avoid re-registration rate limits.
+- Health check: every `WARP_HEALTH_INTERVAL` seconds it fetches Cloudflare trace through SOCKS; after `WARP_HEALTH_FAILURES` consecutive failures, or if the process exits, usque is restarted automatically.
+- Disable with `WARP_ENABLE=0`; the subscription then only has the direct node.
+- If registration fails (rate limit/network), the service degrades to direct-only instead of failing.
 
 ## Port Mapping
 

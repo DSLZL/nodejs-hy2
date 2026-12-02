@@ -84,6 +84,11 @@ chmod +x start.sh
 | `MASQUERADE_URL` | `https://gateway.icloud.com` | 认证失败时反代的站点；设为空则关闭伪装并返回 404。                       |
 | `ECH`         | `0`        | 启用 ECH；仅在提供真实域名证书时生效。                                                  |
 | `CERT_PATH` / `KEY_PATH` | (空) | 真实域名证书与私钥路径；配置后不再生成自签证书。                                       |
+| `WARP_ENABLE` | `1` | 启动 WARP 第二出口（usque MASQUE），订阅额外输出一条 WARP 节点。 |
+| `WARP_PORT` | (自动) | WARP 本地 SOCKS 端口，默认从 1080 起自动选空闲端口。 |
+| `DIRECT_NODE_NAME` / `WARP_NODE_NAME` | `HY2` / `WARP-HY2` | 订阅里的节点名称。 |
+| `USQUE_VERSION` / `USQUE_MIRROR` | `4.2.1` / (空) | usque 版本，或覆盖下载地址（zip 镜像）。 |
+| `WARP_HEALTH_INTERVAL` / `WARP_HEALTH_FAILURES` | `30` / `3` | 健康检查间隔秒数与连续失败次数，超限自动重启 usque。 |
 
 已移除的变量：`UDP_TYPE`、`ARGO_TOKEN`、`ARGO_DOMAIN`、`CFIP`、`ARGO_PORT`。设置后会被忽略并在日志中提示。
 
@@ -95,6 +100,17 @@ chmod +x start.sh
 - **masquerade**：认证失败时把 HTTP/3 请求反代到 `MASQUERADE_URL`，主动探测看到的是真实网站而不是 404。
 - **SNI**：订阅链接中的 `sni` 与自签证书的 CN 都来自 `SNI`。修改 `SNI` 后请删除 `.npm/cert.pem` 与 `.npm/private.key` 再重启，否则证书与订阅不一致。
 - **ECH**：只有在 `CERT_PATH`/`KEY_PATH` 指向真实域名证书且 `ECH=1` 时启用；自签证书下会跳过并在日志说明。ECH key 由 `sing-box generate ech-keypair` 生成并保存在 `.npm/ech.key`。
+
+## WARP 第二出口
+
+默认启动一条走 Cloudflare WARP 的 Hysteria2 节点（与直连节点共用同一端口/UUID 域，使用独立密码）：
+
+- 使用 [usque](https://github.com/Diniboy1123/usque) 的 `l4-socks` 模式，与 MicroWARP 的 MASQUE 路径一致；无需 root、无需 Docker。
+- sing-box 按 Hysteria2 用户路由：`warp` 用户走本地 SOCKS 出口，其余直连。
+- usque 首次启动会自动注册并持久化 `.npm/usque-config.json`，不要删除，否则会重复注册触发 Cloudflare 限流。
+- 健康检查：每 `WARP_HEALTH_INTERVAL` 秒经 SOCKS 访问 Cloudflare trace，连续失败 `WARP_HEALTH_FAILURES` 次或进程退出时自动重启 usque（usque 偶发卡死）。
+- 关闭：`WARP_ENABLE=0`，此时订阅只输出直连节点。
+- WARP 注册失败（限流/网络）时自动降级为仅直连节点，不影响服务启动。
 
 ## 端口映射
 
