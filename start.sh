@@ -379,6 +379,32 @@ fi
 # ================== 生成订阅 ==================
 generate_sub() {
     echo "hysteria2://${UUID}@${PUBLIC_IP}:${HY2_PORT}/?sni=${SNI_DOMAIN}&insecure=1#Hysteria2-Node" > "${FILE_PATH}/sub.txt"
+    cat > "${FILE_PATH}/clash.yaml" <<CLASHEOF
+port: 7890
+socks-port: 7891
+allow-lan: true
+mode: rule
+log-level: info
+
+proxies:
+  - name: Hysteria2-Node
+    type: hysteria2
+    server: ${PUBLIC_IP}
+    port: ${HY2_PORT}
+    password: ${UUID}
+    sni: ${SNI_DOMAIN}
+    skip-cert-verify: true
+
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - Hysteria2-Node
+      - DIRECT
+
+rules:
+  - MATCH,Proxy
+CLASHEOF
 }
 
 # ================== HTTP 服务器脚本 ==================
@@ -394,6 +420,9 @@ const server = http.createServer((req, res) => {
     if (pathname === expected || pathname === expected + '/') {
         res.writeHead(200, {'Content-Type': 'text/plain; charset=utf-8'});
         try { res.end(fs.readFileSync('${FILE_PATH}/sub.txt', 'utf8')); } catch(e) { res.end('error'); }
+    } else if (pathname === expected + '/clash' || pathname === expected + '/clash/') {
+        res.writeHead(200, {'Content-Type': 'text/yaml; charset=utf-8'});
+        try { res.end(fs.readFileSync('${FILE_PATH}/clash.yaml', 'utf8')); } catch(e) { res.end('error'); }
     } else { res.writeHead(404); res.end('404'); }
 });
 
@@ -427,11 +456,12 @@ import os
 PORT = int(os.environ.get('PORT', 8080))
 SUB_PATH = '/${SUB_PATH}'
 SUB_FILE = '${FILE_PATH}/sub.txt'
+CLASH_FILE = '${FILE_PATH}/clash.yaml'
 
 class MyHandler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         pathname = self.path.split('?', 1)[0]
-        if pathname == SUB_PATH or pathname == SUB_PATH + '/':
+        if pathname in (SUB_PATH, SUB_PATH + '/'):
             self.send_response(200)
             self.send_header('Content-type', 'text/plain; charset=utf-8')
             self.end_headers()
@@ -443,6 +473,18 @@ class MyHandler(http.server.SimpleHTTPRequestHandler):
                     self.wfile.write(b"Subscription file not ready yet.")
             except Exception as e:
                 self.wfile.write(f"Error reading subscription: {str(e)}".encode())
+        elif pathname in (SUB_PATH + '/clash', SUB_PATH + '/clash/'):
+            self.send_response(200)
+            self.send_header('Content-type', 'text/yaml; charset=utf-8')
+            self.end_headers()
+            try:
+                if os.path.exists(CLASH_FILE):
+                    with open(CLASH_FILE, 'rb') as f:
+                        self.wfile.write(f.read())
+                else:
+                    self.wfile.write(b"Clash config not ready yet.")
+            except Exception as e:
+                self.wfile.write(f"Error reading clash config: {str(e)}".encode())
         else:
             self.send_response(404)
             self.end_headers()
@@ -534,11 +576,13 @@ echo "[SING-BOX] 已启动 PID: $SB_PID"
 # ================== 生成订阅 ==================
 generate_sub
 SUB_URL="http://${PUBLIC_IP}:${HY2_PORT}/${SUB_PATH}"
+CLASH_URL="${SUB_URL}/clash"
 
 # ================== 输出结果 ==================
 echo ""
 echo "================= 运行状态 ======================"
-echo "Http订阅地址    : $SUB_URL"
+echo "原始订阅地址    : $SUB_URL"
+echo "Clash订阅地址   : $CLASH_URL"
 echo "Http订阅端口    : $HY2_PORT (TCP)"
 echo "UDP服务端口     : $HY2_PORT (UDP) [协议: HY2]"
 echo "订阅路径来源    : $( [ -f "$SUB_PATH_FILE" ] && echo "随机 (保存于 .subpath)" || echo "SUB_PATH 环境变量" )"

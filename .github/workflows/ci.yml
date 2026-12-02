@@ -74,7 +74,7 @@ jobs:
           START_PID=$!
 
           for i in $(seq 1 90); do
-            if [ -f .subpath ] && grep -q "Http订阅地址" /tmp/start.log; then break; fi
+            if [ -f .subpath ] && grep -q "原始订阅地址" /tmp/start.log; then break; fi
             if ! kill -0 "$START_PID" 2>/dev/null; then
               echo "start.sh exited early"; cat /tmp/start.log; exit 1
             fi
@@ -107,8 +107,20 @@ jobs:
           [ "$(grep -c '^hysteria2://' /tmp/sub.txt)" = "1" ] || { echo "unexpected node count"; cat /tmp/sub.txt; exit 1; }
           ! grep -qiE 'vless|tuic' /tmp/sub.txt
 
+          # Clash subscription: valid YAML with a hysteria2 proxy
+          curl -s --max-time 10 -o /tmp/clash.yaml -w '%{http_code}' "${LOCAL_URL}/clash" | grep -q "^200$" || { echo "clash subscription failed"; exit 1; }
+          python3 - <<'PY'
+          import yaml
+          cfg = yaml.safe_load(open('/tmp/clash.yaml'))
+          proxies = cfg['proxies']
+          assert len(proxies) == 1, proxies
+          p = proxies[0]
+          assert p['type'] == 'hysteria2', p
+          assert p['password'] and p['server'] and p['port'] and p['sni'], p
+          PY
+
           # other paths are 404
-          for p in "/sub" "/x${SUB}" "/${SUB}/extra"; do
+          for p in "/sub" "/x${SUB}" "/${SUB}/extra" "/${SUB}/clash/extra"; do
             CODE=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}${p}")
             [ "$CODE" = "404" ] || { echo "$p returned $CODE"; exit 1; }
           done
@@ -143,7 +155,7 @@ jobs:
           MASQUERADE_URL= HY2_PORT=3001 bash start.sh > /tmp/start2.log 2>&1 &
           START2_PID=$!
           for i in $(seq 1 60); do
-            [ -f .npm/config.json ] && grep -q "Http订阅地址" /tmp/start2.log && break
+            [ -f .npm/config.json ] && grep -q "原始订阅地址" /tmp/start2.log && break
             kill -0 "$START2_PID" 2>/dev/null || { echo "second start exited"; cat /tmp/start2.log; exit 1; }
             sleep 1
           done

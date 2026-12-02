@@ -102,6 +102,17 @@ Removed variables: `UDP_TYPE`, `ARGO_TOKEN`, `ARGO_DOMAIN`, `CFIP`, `ARGO_PORT`.
 | **3000 (UDP)** | Proxy Traffic | Hysteria2 data channel. |
 | **3000 (TCP)** | Subscription | Access this port to get node configuration links. |
 
+## Subscription Formats
+
+The subscription service exposes two formats:
+
+| URL | Content |
+| :--- | :--- |
+| `http://IP:PORT/<SUB_PATH>` | Raw link list, plain text, one `hysteria2://` node |
+| `http://IP:PORT/<SUB_PATH>/clash` | Clash (mihomo) YAML, usable directly as a Clash subscription |
+
+Both respond only on their exact paths; anything else returns 404.
+
 ## Subscription Security
 
 The subscription path is randomly generated — an unguessable URL. This prevents casual enumeration but is **not authentication**: the path can leak via logs, sharing, or client configs. For stronger access control, add authentication or source-IP restrictions at a reverse proxy.
@@ -111,7 +122,7 @@ The subscription endpoint only answers its exact path `/<SUB_PATH>`; all other p
 ## Upgrading from Older Versions
 
 - Tuic / VLESS nodes are gone and Cloudflare Tunnel is removed; `ARGO_*` variables are ignored.
-- If `SUB_PATH` was not set, the first start generates a new random path. Use the `Http订阅地址` printed in the logs, or read `.subpath`.
+- If `SUB_PATH` was not set, the first start generates a new random path. Use the `原始订阅地址` / `Clash订阅地址` printed in the logs, or read `.subpath`.
 - Update your client subscription URL accordingly.
 
 ---
