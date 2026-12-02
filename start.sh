@@ -45,7 +45,7 @@ SYSCTL_TUNE="${SYSCTL_TUNE:-1}"          # 1=调整缓冲区 sysctl
 SPEEDTEST="${SPEEDTEST:-1}"              # 1=启动时测速
 SPEEDTEST_TTL="${SPEEDTEST_TTL:-86400}"  # 测速缓存有效期(秒)
 SNI_DOMAIN="${SNI:-www.bing.com}"
-MASQUERADE_URL="${MASQUERADE_URL-https://www.bing.com}"
+MASQUERADE_URL="${MASQUERADE_URL-https://gateway.icloud.com}"
 ECH_ENABLE="${ECH:-0}"
 CERT_PATH_CFG="${CERT_PATH:-}"
 KEY_PATH_CFG="${KEY_PATH:-}"

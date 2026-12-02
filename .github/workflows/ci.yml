@@ -114,7 +114,7 @@ jobs:
           import json
           ib = json.load(open('.npm/config.json'))['inbounds'][0]
           assert ib['type'] == 'hysteria2', ib['type']
-          assert ib.get('masquerade') == 'https://www.bing.com', ib.get('masquerade')
+          assert ib.get('masquerade') == 'https://gateway.icloud.com', ib.get('masquerade')
           assert 'up_mbps' not in ib and 'down_mbps' not in ib, 'bandwidth set while SPEEDTEST=0'
           assert 'ech' not in ib['tls'], 'ECH enabled with self-signed cert'
           PY
