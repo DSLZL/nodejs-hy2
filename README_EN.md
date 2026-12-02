@@ -75,8 +75,25 @@ The script loads `.env` from the current directory or reads system environment v
 | `UUID` | (random) | Fixed UUID. When empty, auto-generated and persisted to `.npm/uuid.txt`. |
 | `SB_VERSION` | `1.14.7` | sing-box version (official release). |
 | `SB_MIRROR` | (empty) | Override sing-box download URL (linux tar.gz mirror). |
+| `SYSCTL_TUNE` | `1` | Tune TCP buffers by memory size; needs root, skipped on failure. |
+| `SPEEDTEST` | `1` | Measure bandwidth on start and apply it to Hysteria2; on failure no limit. Use `0` to disable. |
+| `SPEEDTEST_TTL` | `86400` | Speedtest cache TTL in seconds. |
+| `UP_MBPS` / `DOWN_MBPS` | (empty) | Manual bandwidth in Mbps; skips the speedtest. |
+| `SNI` | `www.bing.com` | Domain used in the subscription and self-signed cert; delete the old cert after changing. |
+| `MASQUERADE_URL` | `https://www.bing.com` | Target reverse-proxied on auth failure; empty disables it and returns 404. |
+| `ECH` | `0` | Enable ECH; only effective with a real domain certificate. |
+| `CERT_PATH` / `KEY_PATH` | (empty) | Real certificate and key paths; disables the self-signed cert. |
 
 Removed variables: `UDP_TYPE`, `ARGO_TOKEN`, `ARGO_DOMAIN`, `CFIP`, `ARGO_PORT`. They are ignored with a log notice.
+
+## Network Tuning and Camouflage
+
+- **BBR**: the kernel congestion control is checked at start; if `bbr` is missing, `tcp_bbr` is loaded (and persisted) before switching. Without root or the module, the current algorithm is kept and logged.
+- **TCP buffers**: `rmem_max`/`wmem_max` and `tcp_rmem`/`tcp_wmem` are tuned by memory size (`SYSCTL_TUNE=0` disables).
+- **Bandwidth**: download/upload are measured against Cloudflare, multiplied by 0.9, and written to `up_mbps`/`down_mbps`; results are cached for 24h. On failure no bandwidth is set (no limit).
+- **masquerade**: failed auth requests are reverse-proxied to `MASQUERADE_URL`, so probes see a real site instead of a 404.
+- **SNI**: both the subscription `sni` and the self-signed cert CN come from `SNI`. Delete `.npm/cert.pem` and `.npm/private.key` after changing it.
+- **ECH**: enabled only when `CERT_PATH`/`KEY_PATH` point to a real certificate and `ECH=1`; with a self-signed cert it is skipped with a log message. The key comes from `sing-box generate ech-keypair` and is stored in `.npm/ech.key`.
 
 ## Port Mapping
 

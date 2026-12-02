@@ -44,6 +44,9 @@ jobs:
         env:
           UUID: 11111111-2222-3333-4444-555555555555
           HY2_PORT: "3000"
+          # keep CI deterministic: no sysctl writes, no network speedtest
+          SYSCTL_TUNE: "0"
+          SPEEDTEST: "0"
         run: |
           set -euo pipefail
 
@@ -105,6 +108,20 @@ jobs:
             [ "$CODE" = "404" ] || { echo "$p returned $CODE"; exit 1; }
           done
 
+          # generated config: masquerade on by default, no bandwidth (SPEEDTEST=0),
+          # no ECH with a self-signed cert
+          python3 - <<'PY'
+          import json
+          ib = json.load(open('.npm/config.json'))['inbounds'][0]
+          assert ib['type'] == 'hysteria2', ib['type']
+          assert ib.get('masquerade') == 'https://www.bing.com', ib.get('masquerade')
+          assert 'up_mbps' not in ib and 'down_mbps' not in ib, 'bandwidth set while SPEEDTEST=0'
+          assert 'ech' not in ib['tls'], 'ECH enabled with self-signed cert'
+          PY
+
+          # runner is non-root: BBR/sysctl steps must degrade, not abort
+          grep -q "\[BBR\]" /tmp/start.log || { echo "BBR step did not run"; exit 1; }
+
           # Hysteria2 inbound is listening on UDP
           sudo "$(command -v ss)" -lun | grep -q ":${PORT} " || { echo "no UDP listener on $PORT"; exit 1; }
 
@@ -114,6 +131,28 @@ jobs:
           sleep 1
           if ps aux | grep -F "${PWD}/.npm/sb" | grep -v grep >/dev/null; then
             echo "sing-box still running after SIGTERM"; exit 1
+          fi
+
+          # masquerade can be disabled
+          rm -rf .npm; KEEP_SUB=$(cat .subpath)
+          MASQUERADE_URL= HY2_PORT=3001 bash start.sh > /tmp/start2.log 2>&1 &
+          START2_PID=$!
+          for i in $(seq 1 60); do
+            [ -f .npm/config.json ] && grep -q "Http订阅地址" /tmp/start2.log && break
+            kill -0 "$START2_PID" 2>/dev/null || { echo "second start exited"; cat /tmp/start2.log; exit 1; }
+            sleep 1
+          done
+          python3 - <<'PY'
+          import json
+          ib = json.load(open('.npm/config.json'))['inbounds'][0]
+          assert 'masquerade' not in ib, 'masquerade present when disabled'
+          PY
+          CODE=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1:3001/${KEEP_SUB}")
+          [ "$CODE" = "200" ] || { echo "second run subscription returned $CODE"; exit 1; }
+          kill -TERM "$START2_PID"; wait "$START2_PID" || true
+          sleep 1
+          if ps aux | grep -F "${PWD}/.npm/sb" | grep -v grep >/dev/null; then
+            echo "sing-box still running after second SIGTERM"; exit 1
           fi
 
   docker:

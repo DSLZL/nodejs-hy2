@@ -40,6 +40,18 @@ for legacy in UDP_TYPE ARGO_TOKEN ARGO_DOMAIN CFIP ARGO_PORT; do
     fi
 done
 
+# 3. 网络调优与伪装配置
+SYSCTL_TUNE="${SYSCTL_TUNE:-1}"          # 1=调整缓冲区 sysctl
+SPEEDTEST="${SPEEDTEST:-1}"              # 1=启动时测速
+SPEEDTEST_TTL="${SPEEDTEST_TTL:-86400}"  # 测速缓存有效期(秒)
+SNI_DOMAIN="${SNI:-www.bing.com}"
+MASQUERADE_URL="${MASQUERADE_URL-https://www.bing.com}"
+ECH_ENABLE="${ECH:-0}"
+CERT_PATH_CFG="${CERT_PATH:-}"
+KEY_PATH_CFG="${KEY_PATH:-}"
+UP_MBPS_CFG="${UP_MBPS:-}"
+DOWN_MBPS_CFG="${DOWN_MBPS:-}"
+
 # ================== 端口自动检测 ==================
 # 检查端口是否被占用 (TCP)
 is_port_busy() {
@@ -100,6 +112,126 @@ export FILE_PATH="${PWD}/.npm"
 SUB_PATH_FILE="${PWD}/.subpath"
 
 mkdir -p "$FILE_PATH"
+
+# ================== BBR 与 sysctl 调优 ==================
+tune_network() {
+    local available current
+    available=$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || echo "")
+    current=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "")
+
+    if ! echo " $available " | grep -q " bbr "; then
+        echo "[BBR] 当前内核未启用 bbr，尝试加载 tcp_bbr 模块..."
+        if command -v modprobe >/dev/null 2>&1 && modprobe tcp_bbr 2>/dev/null; then
+            mkdir -p /etc/modules-load.d 2>/dev/null && echo "tcp_bbr" > /etc/modules-load.d/bbr.conf 2>/dev/null || true
+            available=$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || echo "")
+        fi
+    fi
+
+    if echo " $available " | grep -q " bbr "; then
+        if [ "$current" = "bbr" ]; then
+            echo "[BBR] 已在使用 bbr"
+        elif echo "bbr" > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null; then
+            echo "[BBR] 已切换: ${current:-未知} -> bbr"
+        else
+            echo "[BBR] 无权限写入 tcp_congestion_control，保持 ${current:-未知}"
+        fi
+    else
+        echo "[BBR] bbr 不可用 (模块加载失败或内核不支持)，保持 ${current:-未知}"
+    fi
+
+    if [ "$SYSCTL_TUNE" != "1" ]; then
+        echo "[sysctl] 调优已关闭"
+        return 0
+    fi
+
+    local mem_kb rmem
+    mem_kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+    if [ "$mem_kb" -le 2097152 ]; then
+        rmem=4194304
+    elif [ "$mem_kb" -le 8388608 ]; then
+        rmem=16777216
+    else
+        rmem=33554432
+    fi
+
+    if command -v sysctl >/dev/null 2>&1; then
+        sysctl -w "net.core.rmem_max=$rmem" "net.core.wmem_max=$rmem" \
+            "net.ipv4.tcp_rmem=4096 87380 $rmem" "net.ipv4.tcp_wmem=4096 65536 $rmem" >/dev/null 2>&1 || true
+    else
+        echo "$rmem" > /proc/sys/net/core/rmem_max 2>/dev/null || true
+        echo "$rmem" > /proc/sys/net/core/wmem_max 2>/dev/null || true
+        echo "4096 87380 $rmem" > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || true
+        echo "4096 65536 $rmem" > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || true
+    fi
+    if [ "$(cat /proc/sys/net/core/rmem_max 2>/dev/null)" = "$rmem" ]; then
+        echo "[sysctl] 缓冲区已调优: rmem_max=wmem_max=$rmem"
+    else
+        echo "[sysctl] 无权限写入缓冲区参数，跳过"
+    fi
+}
+
+tune_network
+
+# ================== 带宽自测 ==================
+BW_CACHE="${FILE_PATH}/bw.json"
+
+speedtest_mbps() {
+    # 下行: 下载 10MB，用 size/time 计算 Mbps (单次请求)
+    local bytes t
+    read -r bytes t < <(curl -s -o /dev/null --max-time 15 \
+        -w '%{size_download} %{time_total}' \
+        https://speed.cloudflare.com/__down?bytes=10000000 2>/dev/null || echo "0 0")
+    awk -v b="${bytes:-0}" -v t="${t:-0}" 'BEGIN { if (t > 0 && b > 0) printf "%d\n", b*8/t/1000000 }'
+}
+
+resolve_bandwidth() {
+    if [ -n "$UP_MBPS_CFG" ] && [ -n "$DOWN_MBPS_CFG" ]; then
+        echo "[测速] 使用手工配置 up=$UP_MBPS_CFG down=$DOWN_MBPS_CFG"
+        UP_MBPS="$UP_MBPS_CFG"; DOWN_MBPS="$DOWN_MBPS_CFG"
+        return 0
+    fi
+
+    if [ -f "$BW_CACHE" ]; then
+        local ts now up down
+        read -r ts up down < <(sed -E 's/.*"ts":([0-9]+).*"up":([0-9]+).*"down":([0-9]+).*/\1 \2 \3/' "$BW_CACHE" 2>/dev/null)
+        now=$(date +%s)
+        if [ -n "$ts" ] && [ $((now - ts)) -lt "$SPEEDTEST_TTL" ] && [ "${up:-0}" -gt 0 ] 2>/dev/null; then
+            echo "[测速] 使用缓存 up=${up}Mbps down=${down}Mbps"
+            UP_MBPS=$up; DOWN_MBPS=$down
+            return 0
+        fi
+    fi
+
+    if [ "$SPEEDTEST" != "1" ]; then
+        echo "[测速] 已关闭，不设置带宽限制"
+        return 0
+    fi
+
+    echo "[测速] 测试中..."
+    local down up
+    down=$(speedtest_mbps)
+    # 上行: POST 5MB 并取耗时 (用临时文件，避免命令行参数过长)
+    local t payload
+    payload="${FILE_PATH}/speedtest-up.bin"
+    dd if=/dev/zero of="$payload" bs=1M count=5 2>/dev/null
+    t=$(curl -s -o /dev/null --max-time 20 -w '%{time_total}' -X POST \
+        --data-binary "@${payload}" https://speed.cloudflare.com/__up 2>/dev/null || echo 0)
+    rm -f "$payload"
+    if [ "${down:-0}" -gt 0 ] && [ "${t:-0}" -gt 0 ]; then
+        up=$(awk -v t="$t" 'BEGIN { printf "%d", 5000000*8/t/1000000 }')
+        # 0.9 安全系数
+        UP_MBPS=$((up * 9 / 10)); DOWN_MBPS=$((down * 9 / 10))
+        [ "$UP_MBPS" -lt 1 ] && UP_MBPS=1
+        [ "$DOWN_MBPS" -lt 1 ] && DOWN_MBPS=1
+        printf '{"ts":%s,"up":%s,"down":%s}\n' "$(date +%s)" "$UP_MBPS" "$DOWN_MBPS" > "$BW_CACHE"
+        echo "[测速] 结果 up=${UP_MBPS}Mbps down=${DOWN_MBPS}Mbps (已缓存)"
+    else
+        echo "[测速] 测速失败，不设置带宽限制"
+    fi
+}
+
+resolve_bandwidth
+
 
 # ================== 订阅路径 ==================
 if [ -z "$SUB_PATH" ]; then
@@ -182,25 +314,69 @@ download_singbox() {
 
 download_singbox
 
-# ================== 证书生成 (已存在则复用) ==================
+# ================== 证书 (用户提供优先，否则自签并复用) ==================
 CERT_FILE="${FILE_PATH}/cert.pem"
 KEY_FILE="${FILE_PATH}/private.key"
+USING_EXTERNAL_CERT=0
 
-if [ -s "$CERT_FILE" ] && [ -s "$KEY_FILE" ]; then
-    echo "[证书] 复用已有证书"
-else
-    echo "[证书] 生成中..."
-    if ! { command -v openssl >/dev/null 2>&1 && openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$KEY_FILE" -out "$CERT_FILE" -days 3650 -subj "/CN=www.bing.com" >/dev/null 2>&1; }; then
-        echo "[证书] openssl 不可用或生成失败，使用内置证书回退"
-        printf -- "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIM4792SEtPqIt1ywqTd/0bYidBqpYV/+siNnfBYsdUYsoAoGCCqGSM49\nAwEHoUQDQgAE1kHafPj07rJG+HboH2ekAI4r+e6TL38GWASAnngZreoQDF16ARa/\nTsyLyFoPkhTxSbehH/OBEjHtSZGaDhMqQ==\n-----END EC PRIVATE KEY-----\n" > "$KEY_FILE"
-        printf -- "-----BEGIN CERTIFICATE-----\nMIIBejCCASGgAwIBAgIUFWeQL3556PNJLp/veCFxGNj9crkwCgYIKoZIzj0EAwIw\nEzERMA8GA1UEAwwIYmluZy5jb20wHhcNMjUwMTAxMDEwMTAwWhcNMzUwMTAxMDEw\nMTAwWjATMREwDwYDVQQDDAhiaW5nLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEH\nA0IABNZB2nz49O6yRvh26B9npACOK/nuky9/BlgEgJ54Ga3qEAxdegEWv07Mi8ha\nD5IU8Um3oR/zgRIx7UmRmg4TKkOjUzBRMB0GA1UdDgQWBBTV1cFID7UISE7PLTBR\nBfGbgrkMNzAfBgNVHSMEGDAWgBTV1cFID7UISE7PLTBRBfGbgrkMNzAPBgNVHRMB\nAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIARDAJvg0vd/ytrQVvEcSm6XTlB+\neQ6OFb9LbLYL9Zi+AiB+foMbi4y/0YUQlTtz7as9S8/lciBF5VCUoVIKS+vX2g==\n-----END CERTIFICATE-----\n" > "$CERT_FILE"
+if [ -n "$CERT_PATH_CFG" ] && [ -n "$KEY_PATH_CFG" ]; then
+    if [ -s "$CERT_PATH_CFG" ] && [ -s "$KEY_PATH_CFG" ]; then
+        CERT_FILE="$CERT_PATH_CFG"
+        KEY_FILE="$KEY_PATH_CFG"
+        USING_EXTERNAL_CERT=1
+        echo "[证书] 使用用户提供的证书: $CERT_FILE"
+    else
+        echo "[证书] CERT_PATH/KEY_PATH 指定的文件不存在，回退到自签证书"
     fi
-    echo "[证书] 已就绪"
+fi
+
+if [ "$USING_EXTERNAL_CERT" -eq 0 ]; then
+    if [ -s "$CERT_FILE" ] && [ -s "$KEY_FILE" ]; then
+        echo "[证书] 复用已有证书"
+    else
+        echo "[证书] 生成中 (CN=$SNI_DOMAIN)..."
+        if ! { command -v openssl >/dev/null 2>&1 && openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$KEY_FILE" -out "$CERT_FILE" -days 3650 -subj "/CN=${SNI_DOMAIN}" >/dev/null 2>&1; }; then
+            echo "[证书] openssl 不可用或生成失败，使用内置证书回退"
+            printf -- "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIM4792SEtPqIt1ywqTd/0bYidBqpYV/+siNnfBYsdUYsoAoGCCqGSM49\nAwEHoUQDQgAE1kHafPj07rJG+HboH2ekAI4r+e6TL38GWASAnngZreoQDF16ARa/\nTsyLyFoPkhTxSbehH/OBEjHtSZGaDhMqQ==\n-----END EC PRIVATE KEY-----\n" > "$KEY_FILE"
+            printf -- "-----BEGIN CERTIFICATE-----\nMIIBejCCASGgAwIBAgIUFWeQL3556PNJLp/veCFxGNj9crkwCgYIKoZIzj0EAwIw\nEzERMA8GA1UEAwwIYmluZy5jb20wHhcNMjUwMTAxMDEwMTAwWhcNMzUwMTAxMDEw\nMTAwWjATMREwDwYDVQQDDAhiaW5nLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEH\nA0IABNZB2nz49O6yRvh26B9npACOK/nuky9/BlgEgJ54Ga3qEAxdegEWv07Mi8ha\nD5IU8Um3oR/zgRIx7UmRmg4TKkOjUzBRMB0GA1UdDgQWBBTV1cFID7UISE7PLTBR\nBfGbgrkMNzAfBgNVHSMEGDAWgBTV1cFID7UISE7PLTBRBfGbgrkMNzAPBgNVHRMB\nAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIARDAJvg0vd/ytrQVvEcSm6XTlB+\neQ6OFb9LbLYL9Zi+AiB+foMbi4y/0YUQlTtz7as9S8/lciBF5VCUoVIKS+vX2g==\n-----END CERTIFICATE-----\n" > "$CERT_FILE"
+        fi
+        echo "[证书] 已就绪"
+    fi
+fi
+
+# ================== ECH (仅在用户提供真实证书时启用) ==================
+ECH_KEY_FILE="${FILE_PATH}/ech.key"
+ECH_ENABLED=0
+if [ "$ECH_ENABLE" = "1" ]; then
+    if [ "$USING_EXTERNAL_CERT" -eq 0 ]; then
+        echo "[ECH] 需要真实域名证书 (CERT_PATH/KEY_PATH)，当前为自签证书，不启用 ECH"
+    elif [ ! -x "$SB_FILE" ]; then
+        echo "[ECH] sing-box 不可用，不启用 ECH"
+    else
+        if [ ! -s "$ECH_KEY_FILE" ]; then
+            # ech-keypair 输出两段 PEM 到 stdout: ECH CONFIGS 然后 ECH KEYS；
+            # tls.ech.key_path 只接受 ECH KEYS 段
+            local_ech_out="${FILE_PATH}/ech.out"
+            if "$SB_FILE" generate ech-keypair "$SNI_DOMAIN" > "$local_ech_out" 2>/dev/null && \
+               awk '/-----BEGIN ECH KEYS-----/,/-----END ECH KEYS-----/' "$local_ech_out" > "$ECH_KEY_FILE" && \
+               [ -s "$ECH_KEY_FILE" ]; then
+                echo "[ECH] 已生成 ECH key"
+            else
+                rm -f "$ECH_KEY_FILE"
+                echo "[ECH] ECH key 生成失败，不启用 ECH"
+            fi
+            rm -f "$local_ech_out"
+        fi
+        if [ -s "$ECH_KEY_FILE" ]; then
+            ECH_ENABLED=1
+            echo "[ECH] 已启用"
+        fi
+    fi
 fi
 
 # ================== 生成订阅 ==================
 generate_sub() {
-    echo "hysteria2://${UUID}@${PUBLIC_IP}:${HY2_PORT}/?sni=www.bing.com&insecure=1#Hysteria2-Node" > "${FILE_PATH}/sub.txt"
+    echo "hysteria2://${UUID}@${PUBLIC_IP}:${HY2_PORT}/?sni=${SNI_DOMAIN}&insecure=1#Hysteria2-Node" > "${FILE_PATH}/sub.txt"
 }
 
 # ================== HTTP 服务器脚本 ==================
@@ -298,6 +474,21 @@ fi
 # ================== 生成 sing-box 配置 ==================
 echo "[CONFIG] 生成配置..."
 
+# 带宽字段：测速或手工配置有值时才写入 (空=不限速)
+BW_JSON=""
+if [ -n "$UP_MBPS" ] && [ -n "$DOWN_MBPS" ]; then
+    BW_JSON="    \"up_mbps\": ${UP_MBPS},
+    \"down_mbps\": ${DOWN_MBPS},"
+fi
+
+# masquerade：认证失败时反代目标站点，空则保持 404
+MASQUERADE_JSON=""
+[ -n "$MASQUERADE_URL" ] && MASQUERADE_JSON="\"masquerade\": \"${MASQUERADE_URL}\","
+
+# ECH：仅在启用且有 key 时写入
+ECH_JSON=""
+[ "$ECH_ENABLED" = "1" ] && ECH_JSON="\"ech\": {\"enabled\": true, \"key_path\": \"${ECH_KEY_FILE}\"},"
+
 cat > "${FILE_PATH}/config.json" <<CFGEOF
 {
     "log": {"level": "warn"},
@@ -307,10 +498,13 @@ cat > "${FILE_PATH}/config.json" <<CFGEOF
             "tag": "hy2-in",
             "listen": "::",
             "listen_port": ${HY2_PORT},
+${BW_JSON}
             "users": [{"password": "${UUID}"}],
+            ${MASQUERADE_JSON}
             "tls": {
                 "enabled": true,
                 "alpn": ["h3"],
+                ${ECH_JSON}
                 "certificate_path": "${CERT_FILE}",
                 "key_path": "${KEY_FILE}"
             }
