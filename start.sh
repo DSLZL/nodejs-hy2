@@ -54,9 +54,10 @@ KEY_PATH_CFG="${KEY_PATH:-}"
 UP_MBPS_CFG="${UP_MBPS:-}"
 DOWN_MBPS_CFG="${DOWN_MBPS:-}"
 
-# 4. WARP 出口 (usque / MicroWARP 同款 MASQUE L4 SOCKS)
+# 4. WARP 出口 (usque / MicroWARP 同款 MASQUE)
 WARP_ENABLE="${WARP_ENABLE:-1}"          # 1=启动第二条走 WARP 出口的节点
 WARP_PORT="${WARP_PORT:-}"               # 本地 SOCKS 监听端口 (空=自动选)
+WARP_MODE="${WARP_MODE:-auto}"           # auto=先 l4-socks(QUIC)，不通再降级 socks --http2(TCP)；l4-socks / http2 可强制
 WARP_NODE_NAME="${WARP_NODE_NAME:-WARP-HY2}"
 DIRECT_NODE_NAME="${DIRECT_NODE_NAME:-HY2}"
 USQUE_VERSION="${USQUE_VERSION:-4.2.1}"
@@ -65,8 +66,9 @@ WARP_HEALTH_INTERVAL="${WARP_HEALTH_INTERVAL:-30}"
 WARP_HEALTH_FAILURES="${WARP_HEALTH_FAILURES:-3}"
 WARP_CONFIG_SRC="${WARP_CONFIG:-}"        # 复用已有 usque 配置（可选）
 
-# ================== WARP 出口 (usque l4-socks) ==================
+# ================== WARP 出口 (usque l4-socks / socks --http2) ==================
 WARP_PID=""
+WARP_MODE_ACTIVE=""   # 当前 usque 子命令: l4-socks 或 http2
 
 download_usque() {
     if [ -x "$USQUE_FILE" ]; then return 0; fi
@@ -86,7 +88,8 @@ download_usque() {
     local bin
     bin=$(find "$FILE_PATH" -maxdepth 2 -type f -name usque | head -1)
     [ -z "$bin" ] && { echo "[WARP] 压缩包中未找到 usque"; return 1; }
-    mv -f "$bin" "$USQUE_FILE"
+    # 压缩包可能直接解出 usque 到目标路径，此时无需移动
+    [ "$bin" = "$USQUE_FILE" ] || mv -f "$bin" "$USQUE_FILE"
     chmod +x "$USQUE_FILE"
     rm -f "$archive"
     echo "[WARP] usque 就绪"
@@ -119,23 +122,42 @@ start_warp() {
 
     [ -n "$WARP_SOCKS_PORT" ] || WARP_SOCKS_PORT="${WARP_PORT:-$(find_available_port 1080 "$HY2_PORT")}"
     echo "$WARP_SOCKS_PORT" > "$WARP_SOCKS_PORT_FILE"
-    echo "[WARP] 启动 MASQUE L4 SOCKS (127.0.0.1:${WARP_SOCKS_PORT})..."
-    NO_PROXY= "$USQUE_FILE" l4-socks -c "$USQUE_CONFIG" -b 127.0.0.1 -p "$WARP_SOCKS_PORT" \
-        > "${FILE_PATH}/warp.log" 2>&1 &
+
+    # WARP_MODE: auto 先试 l4-socks (QUIC/UDP)，UDP 被封锁的 PaaS 由健康检查降级到 http2
+    case "$WARP_MODE" in
+        l4-socks) WARP_MODE_ACTIVE="l4-socks" ;;
+        http2)    WARP_MODE_ACTIVE="http2" ;;
+        *)
+            if [ -z "$WARP_MODE_ACTIVE" ]; then WARP_MODE_ACTIVE="l4-socks"; fi
+            ;;
+    esac
+
+    if [ "$WARP_MODE_ACTIVE" = "http2" ]; then
+        echo "[WARP] 启动 MASQUE HTTP/2 SOCKS (TCP+TLS, 127.0.0.1:${WARP_SOCKS_PORT})..."
+        NO_PROXY= "$USQUE_FILE" socks -c "$USQUE_CONFIG" -b 127.0.0.1 -p "$WARP_SOCKS_PORT" --http2 \
+            > "${FILE_PATH}/warp.log" 2>&1 &
+    else
+        echo "[WARP] 启动 MASQUE L4 SOCKS (QUIC/UDP, 127.0.0.1:${WARP_SOCKS_PORT})..."
+        NO_PROXY= "$USQUE_FILE" l4-socks -c "$USQUE_CONFIG" -b 127.0.0.1 -p "$WARP_SOCKS_PORT" \
+            > "${FILE_PATH}/warp.log" 2>&1 &
+    fi
     WARP_PID=$!
     echo "$WARP_PID" > "${FILE_PATH}/warp-pid"
 
-    # 等待 SOCKS 监听可用 (最多 30 秒)
+    # 不做启动超时：本地监听立即建立，QUIC 握手在首个连接时才发生，
+    # 连通性由后台健康检查负责。这里只确认进程没有立刻退出，避免把死进程写进订阅。
     local i
-    for i in $(seq 1 30); do
-        if warp_healthy; then
-            echo "[WARP] 已就绪 PID: $WARP_PID"
+    for i in 1 2 3 4 5; do
+        if ! kill -0 "$WARP_PID" 2>/dev/null; then
+            echo "[WARP] usque 启动失败 (模式: ${WARP_MODE_ACTIVE})，仅提供直连节点。usque 日志："
+            tail -n 5 "${FILE_PATH}/warp.log" | sed 's/^/[WARP]   /'
+            WARP_PID=""
+            rm -f "${FILE_PATH}/warp-pid"
             return 0
         fi
         sleep 1
     done
-    echo "[WARP] 启动超时，仅提供直连节点"
-    stop_warp
+    echo "[WARP] usque 已启动 PID: $WARP_PID 模式: ${WARP_MODE_ACTIVE} (连通性由后台健康检查监控)"
 }
 
 warp_healthy() {
@@ -144,6 +166,26 @@ warp_healthy() {
     curl -fsS --noproxy '' --connect-timeout 3 --max-time 6 \
         -x "socks5://127.0.0.1:${WARP_SOCKS_PORT}" \
         https://cloudflare.com/cdn-cgi/trace >/dev/null 2>&1
+}
+
+# 健康检查失败时定位原因：进程 / SOCKS 监听 / 本机外网 / WARP 出口
+warp_diagnose() {
+    if [ -z "$WARP_PID" ] || ! kill -0 "$WARP_PID" 2>/dev/null; then
+        echo "[WARP] 诊断: usque 进程已退出 (进程问题)"
+        tail -n 5 "${FILE_PATH}/warp.log" 2>/dev/null | sed 's/^/[WARP]   /'
+        return
+    fi
+    if ! is_port_busy "$WARP_SOCKS_PORT"; then
+        echo "[WARP] 诊断: usque 进程存活但 127.0.0.1:${WARP_SOCKS_PORT} 未监听 (进程卡死或启动异常)"
+        tail -n 5 "${FILE_PATH}/warp.log" 2>/dev/null | sed 's/^/[WARP]   /'
+        return
+    fi
+    if ! curl -fsS --noproxy '' --connect-timeout 5 --max-time 10 https://cloudflare.com/cdn-cgi/trace >/dev/null 2>&1; then
+        echo "[WARP] 诊断: 本机直连外网失败 (运行环境网络问题，与 usque 无关)"
+        return
+    fi
+    echo "[WARP] 诊断: SOCKS 已监听且本机外网正常，但经 WARP 访问外网失败 (WARP 节点/QUIC 出口被阻断)"
+    tail -n 5 "${FILE_PATH}/warp.log" 2>/dev/null | sed 's/^/[WARP]   /'
 }
 
 stop_warp() {
@@ -215,6 +257,8 @@ WARP_SOCKS_PORT="${WARP_PORT:-$(find_available_port 1080 "$HY2_PORT")}"
 export WARP_SOCKS_PORT
 
 # ================== 切换到脚本目录 ==================
+# 自更新用：记录启动前的 ECHO 参数，更新后原样重入
+START_ARGS="$*"
 cd "$(dirname "$0")"
 export FILE_PATH="${PWD}/.npm"
 SUB_PATH_FILE="${PWD}/.subpath"
@@ -223,6 +267,109 @@ mkdir -p "$FILE_PATH"
 USQUE_FILE="${FILE_PATH}/usque"
 USQUE_CONFIG="${FILE_PATH}/usque-config.json"
 WARP_SOCKS_PORT_FILE="${FILE_PATH}/warp-port"
+UPDATE_CACHE="${FILE_PATH}/update.json"
+
+# ================== 自更新 ==================
+# 仅对 zip 部署生效 (git clone / 源码运行不自动改文件)；默认关闭，AUTO_UPDATE=1 开启
+AUTO_UPDATE="${AUTO_UPDATE:-0}"
+
+version_gt() {
+    # 返回 0 表示 $1 严格大于 $2 (只比较 vMAJOR.MINOR.PATCH 数字段)
+    local a="${1#v}" b="${2#v}"
+    a="${a%%-*}"; b="${b%%-*}"
+    [ "$a" = "$b" ] && return 1
+    printf '%s\n%s\n' "$a" "$b" | awk -F. 'NR==1{for(i=1;i<=3;i++)x[i]=$i} NR==2{for(i=1;i<=3;i++)y[i]=$i} END{for(i=1;i<=3;i++){if((x[i]+0)>(y[i]+0))exit 0; if((x[i]+0)<(y[i]+0))exit 1} exit 1}'
+}
+
+current_version() {
+    if [ -f VERSION ]; then
+        tr -d ' \r\n' < VERSION
+    else
+        sed -nE 's/.*"version": *"([^"]+)".*/\1/p' package.json 2>/dev/null | head -1
+    fi
+}
+
+# 检查到新版本时把 zip 完整下载解压到临时目录，再整批替换源码文件。
+# 只覆盖这个列表里的文件，.npm / .subpath / .env 等运行期产物不受影响。
+update_file_list() {
+    cat <<'EOF'
+start.sh
+index.js
+main.py
+package.json
+VERSION
+install.sh
+requirements.txt
+runtime.txt
+Procfile
+.env.template
+Dockerfile
+README.md
+README_EN.md
+EOF
+}
+
+maybe_self_update() {
+    [ "$AUTO_UPDATE" = "1" ] || { echo "[更新] 未开启自更新 (AUTO_UPDATE=1 启用)"; return 0; }
+    [ -d .git ] && { echo "[更新] git 部署，跳过自更新"; return 0; }
+    command -v unzip >/dev/null 2>&1 || { echo "[更新] 缺少 unzip，跳过自更新"; return 0; }
+
+    local cur now ts latest url dir f tmp
+    cur=$(current_version)
+    [ -n "$cur" ] || { echo "[更新] 无法确定当前版本，跳过自更新"; return 0; }
+    echo "[更新] 当前版本: $cur"
+
+    # 12 小时内只查一次，避免每次重启都打 GitHub API
+    now=$(date +%s)
+    if [ -f "$UPDATE_CACHE" ]; then
+        read -r ts latest < <(sed -E 's/.*"ts":([0-9]+).*"tag":"([^"]*)".*/\1 \2/' "$UPDATE_CACHE" 2>/dev/null)
+        if [ -n "$ts" ] && [ $((now - ts)) -lt 43200 ] && [ "${latest#v}" = "${cur#v}" ]; then
+            echo "[更新] 已是检查过的最新版本 (12 小时内)"; return 0
+        fi
+    fi
+
+    latest=$(curl -fsSL --max-time 10 -H 'Accept: application/vnd.github+json' \
+        https://api.github.com/repos/DSLZL/nodejs-hy2/releases/latest 2>/dev/null \
+        | sed -nE 's/.*"tag_name": *"([^"]+)".*/\1/p' | head -1)
+    if [ -z "$latest" ]; then
+        echo "[更新] 无法获取最新版本 (网络或限流)，继续使用当前版本"; return 0
+    fi
+    printf '{"ts":%s,"tag":"%s"}\n' "$now" "$latest" > "$UPDATE_CACHE" 2>/dev/null || true
+
+    if ! version_gt "$latest" "$cur"; then
+        echo "[更新] 已是最新版本 ($latest)"; return 0
+    fi
+    echo "[更新] 发现新版本: $cur -> $latest，开始下载..."
+
+    url="https://github.com/DSLZL/nodejs-hy2/releases/download/${latest}/nodejs-deploy.zip"
+    [ -f main.py ] && url="https://github.com/DSLZL/nodejs-hy2/releases/download/${latest}/python-deploy.zip"
+    dir=$(mktemp -d 2>/dev/null || echo "${FILE_PATH}/update.tmp")
+    tmp="${dir}/pkg.zip"
+    if ! curl -fL --max-time 120 -o "$tmp" "$url"; then
+        echo "[更新] 下载失败，继续使用当前版本"; rm -rf "$dir"; return 0
+    fi
+    if ! (cd "$dir" && unzip -oq pkg.zip 2>/dev/null); then
+        echo "[更新] 解压失败，继续使用当前版本"; rm -rf "$dir"; return 0
+    fi
+    local pkg_root
+    pkg_root=$(find "$dir" -maxdepth 2 -name start.sh -type f | head -1)
+    if [ -z "$pkg_root" ]; then
+        echo "[更新] 包结构异常，继续使用当前版本"; rm -rf "$dir"; return 0
+    fi
+    dir=$(dirname "$pkg_root")
+
+    for f in $(update_file_list); do
+        # 用 rename 原子替换：当前 bash 仍持有旧 start.sh 的 fd，不会读到半截文件
+        [ -f "${dir}/${f}" ] && cp -f "${dir}/${f}" "./${f}.new" && mv -f "./${f}.new" "./${f}"
+    done
+    chmod +x start.sh 2>/dev/null || true
+    rm -rf "${tmp%/*}"
+    echo "[更新] 已更新到 $latest，重新启动..."
+    exec bash start.sh "$START_ARGS"
+}
+
+maybe_self_update
+
 
 # ================== BBR 与 sysctl 调优 ==================
 tune_network() {
@@ -509,24 +656,39 @@ fi
 # ================== WARP 出口启动 ==================
 start_warp
 
-# 健康检查：usque 会偶发卡死，连续失败后自动重启
+# 健康检查：usque 会偶发卡死，连续失败 WARP_HEALTH_FAILURES 次后自动重启
 if [ -n "$WARP_PID" ]; then
     MAIN_PID=$$
     (
+        fails=0
         while kill -0 "$MAIN_PID" 2>/dev/null; do
             sleep "$WARP_HEALTH_INTERVAL"
             if [ -z "$WARP_PID" ] || ! kill -0 "$WARP_PID" 2>/dev/null; then
                 echo "[WARP] usque 已退出，重启..."
                 WARP_PID=""
                 start_warp
+                fails=0
                 continue
             fi
             if warp_healthy; then
+                fails=0
                 continue
             fi
-            echo "[WARP] 健康检查失败，重启 usque..."
-            stop_warp
-            start_warp
+            fails=$((fails + 1))
+            echo "[WARP] 健康检查失败 (${fails}/${WARP_HEALTH_FAILURES})"
+            warp_diagnose
+            if [ "$fails" -ge "$WARP_HEALTH_FAILURES" ]; then
+                if [ "$WARP_MODE" = "auto" ] && [ "$WARP_MODE_ACTIVE" != "http2" ]; then
+                    # UDP 出网可能被 PaaS 封锁：降级为纯 TCP 的 HTTP/2 模式再试
+                    echo "[WARP] QUIC/UDP 出口不可用，降级为 HTTP/2 (TCP+TLS) 模式..."
+                    WARP_MODE_ACTIVE="http2"
+                else
+                    echo "[WARP] 连续失败，重启 usque..."
+                fi
+                stop_warp
+                start_warp
+                fails=0
+            fi
         done
     ) &
     WARP_WATCHDOG_PID=$!
@@ -768,7 +930,7 @@ echo "Clash订阅地址   : $CLASH_URL"
 echo "Http订阅端口    : $HY2_PORT (TCP)"
 echo "UDP服务端口     : $HY2_PORT (UDP) [协议: HY2]"
 echo "订阅路径来源    : $( [ -f "$SUB_PATH_FILE" ] && echo "随机 (保存于 .subpath)" || echo "SUB_PATH 环境变量" )"
-echo "WARP 出口       : $( [ -n "$WARP_PID" ] && echo "已启用 (127.0.0.1:${WARP_SOCKS_PORT})" || echo "未启用" )"
+echo "WARP 出口       : $( [ -n "$WARP_PID" ] && echo "已启用 (模式: ${WARP_MODE_ACTIVE}, 127.0.0.1:${WARP_SOCKS_PORT})" || echo "未启用" )"
 echo ""
 echo "--- 节点详情 ---"
 echo "UUID            : $UUID"

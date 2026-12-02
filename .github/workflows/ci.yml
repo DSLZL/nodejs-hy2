@@ -210,7 +210,7 @@ jobs:
 
           # WARP must actually be up for this job to mean anything
           grep -q "WARP 出口       : 已启用" /tmp/start.log || { echo "WARP not enabled"; exit 1; }
-          grep -q "\[WARP\] 已就绪" /tmp/start.log || { echo "usque not ready"; exit 1; }
+          grep -q "\[WARP\] usque 已启动" /tmp/start.log || { echo "usque not started"; exit 1; }
           test -s .npm/usque-config.json || { echo "usque config missing"; exit 1; }
 
           # subscription carries exactly two hy2 nodes, second named WARP-HY2
