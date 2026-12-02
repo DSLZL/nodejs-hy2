@@ -44,7 +44,7 @@ done
 SYSCTL_TUNE="${SYSCTL_TUNE:-1}"          # 1=调整缓冲区 sysctl
 SPEEDTEST="${SPEEDTEST:-1}"              # 1=启动时测速
 SPEEDTEST_TTL="${SPEEDTEST_TTL:-86400}"  # 测速缓存有效期(秒)
-SNI_DOMAIN="${SNI:-www.bing.com}"
+SNI_DOMAIN="${SNI:-gateway.icloud.com}"
 MASQUERADE_URL="${MASQUERADE_URL-https://gateway.icloud.com}"
 ECH_ENABLE="${ECH:-0}"
 CERT_PATH_CFG="${CERT_PATH:-}"
@@ -337,8 +337,8 @@ if [ "$USING_EXTERNAL_CERT" -eq 0 ]; then
         echo "[证书] 生成中 (CN=$SNI_DOMAIN)..."
         if ! { command -v openssl >/dev/null 2>&1 && openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$KEY_FILE" -out "$CERT_FILE" -days 3650 -subj "/CN=${SNI_DOMAIN}" >/dev/null 2>&1; }; then
             echo "[证书] openssl 不可用或生成失败，使用内置证书回退"
-            printf -- "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIM4792SEtPqIt1ywqTd/0bYidBqpYV/+siNnfBYsdUYsoAoGCCqGSM49\nAwEHoUQDQgAE1kHafPj07rJG+HboH2ekAI4r+e6TL38GWASAnngZreoQDF16ARa/\nTsyLyFoPkhTxSbehH/OBEjHtSZGaDhMqQ==\n-----END EC PRIVATE KEY-----\n" > "$KEY_FILE"
-            printf -- "-----BEGIN CERTIFICATE-----\nMIIBejCCASGgAwIBAgIUFWeQL3556PNJLp/veCFxGNj9crkwCgYIKoZIzj0EAwIw\nEzERMA8GA1UEAwwIYmluZy5jb20wHhcNMjUwMTAxMDEwMTAwWhcNMzUwMTAxMDEw\nMTAwWjATMREwDwYDVQQDDAhiaW5nLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEH\nA0IABNZB2nz49O6yRvh26B9npACOK/nuky9/BlgEgJ54Ga3qEAxdegEWv07Mi8ha\nD5IU8Um3oR/zgRIx7UmRmg4TKkOjUzBRMB0GA1UdDgQWBBTV1cFID7UISE7PLTBR\nBfGbgrkMNzAfBgNVHSMEGDAWgBTV1cFID7UISE7PLTBRBfGbgrkMNzAPBgNVHRMB\nAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIARDAJvg0vd/ytrQVvEcSm6XTlB+\neQ6OFb9LbLYL9Zi+AiB+foMbi4y/0YUQlTtz7as9S8/lciBF5VCUoVIKS+vX2g==\n-----END CERTIFICATE-----\n" > "$CERT_FILE"
+            printf -- "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgdjuvmbP2HmHlr3Vv\nwIq7vCszom8ComD5+Dwl3G1pIEuhRANCAATSeLQtFrgnGnsYWum2I3o1qw0LeTAZ\nMo2fkgaFl5jR33IVlmIStr6PmmTuHy7ecuZX+hxFTTr0sPOwUUQtlywz\n-----END PRIVATE KEY-----\n" > "$KEY_FILE"
+            printf -- "-----BEGIN CERTIFICATE-----\nMIIBjzCCATWgAwIBAgIUJ+r2eqea9GQcU+24hEG3YipPbhIwCgYIKoZIzj0EAwIw\nHTEbMBkGA1UEAwwSZ2F0ZXdheS5pY2xvdWQuY29tMB4XDTI2MTIwMjEzNDczNloX\nDTM2MTEyOTEzNDczNlowHTEbMBkGA1UEAwwSZ2F0ZXdheS5pY2xvdWQuY29tMFkw\nEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE0ni0LRa4Jxp7GFrptiN6NasNC3kwGTKN\nn5IGhZeY0d9yFZZiEra+j5pk7h8u3nLmV/ocRU069LDzsFFELZcsM6NTMFEwHQYD\nVR0OBBYEFDMzEneZO0EzmDvzlJxjIj+7xP74MB8GA1UdIwQYMBaAFDMzEneZO0Ez\nmDvzlJxjIj+7xP74MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIg\nUJqJvQFNiULfcwAF8JW5ExAhfryWg/eQsAfuJ0VFWokCIQC2M4xYaaJfwzTJpw3o\nssddMsaERRgS0zg0E+kPoq1YAw==\n-----END CERTIFICATE-----\n" > "$CERT_FILE"
         fi
         echo "[证书] 已就绪"
     fi

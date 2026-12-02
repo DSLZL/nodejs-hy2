@@ -80,7 +80,7 @@ chmod +x start.sh
 | `SPEEDTEST`   | `1`        | 启动时测速并写入 Hysteria2 带宽；失败则不限速。关闭用 `0`。                              |
 | `SPEEDTEST_TTL` | `86400` | 测速缓存有效期（秒）。                                                                  |
 | `UP_MBPS` / `DOWN_MBPS` | (空) | 手工指定带宽（Mbps），设置后跳过自动测速。                                             |
-| `SNI`         | `www.bing.com` | 订阅与自签证书使用的域名；修改后需删除旧证书。                                      |
+| `SNI`         | `gateway.icloud.com` | 订阅与自签证书使用的域名；修改后需删除旧证书。                                      |
 | `MASQUERADE_URL` | `https://gateway.icloud.com` | 认证失败时反代的站点；设为空则关闭伪装并返回 404。                       |
 | `ECH`         | `0`        | 启用 ECH；仅在提供真实域名证书时生效。                                                  |
 | `CERT_PATH` / `KEY_PATH` | (空) | 真实域名证书与私钥路径；配置后不再生成自签证书。                                       |

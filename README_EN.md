@@ -79,7 +79,7 @@ The script loads `.env` from the current directory or reads system environment v
 | `SPEEDTEST` | `1` | Measure bandwidth on start and apply it to Hysteria2; on failure no limit. Use `0` to disable. |
 | `SPEEDTEST_TTL` | `86400` | Speedtest cache TTL in seconds. |
 | `UP_MBPS` / `DOWN_MBPS` | (empty) | Manual bandwidth in Mbps; skips the speedtest. |
-| `SNI` | `www.bing.com` | Domain used in the subscription and self-signed cert; delete the old cert after changing. |
+| `SNI` | `gateway.icloud.com` | Domain used in the subscription and self-signed cert; delete the old cert after changing. |
 | `MASQUERADE_URL` | `https://gateway.icloud.com` | Target reverse-proxied on auth failure; empty disables it and returns 404. |
 | `ECH` | `0` | Enable ECH; only effective with a real domain certificate. |
 | `CERT_PATH` / `KEY_PATH` | (empty) | Real certificate and key paths; disables the self-signed cert. |
