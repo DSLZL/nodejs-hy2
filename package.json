@@ -1,6 +1,6 @@
 {
   "name": "SB-NJ",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Hysteria2 + Node.js subscription service",
   "main": "index.js",
   "type": "commonjs",
