@@ -173,6 +173,96 @@ jobs:
             echo "sing-box still running after second SIGTERM"; exit 1
           fi
 
+  warp:
+    name: WARP egress (real usque)
+    runs-on: ubuntu-latest
+    # WARP registration needs Cloudflare reachability; skip on forks or when
+    # the runner cannot reach it rather than blocking merges.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install unzip
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq unzip
+
+      - name: Run start.sh with WARP enabled
+        env:
+          UUID: 11111111-2222-3333-4444-555555555555
+          HY2_PORT: "3000"
+          SYSCTL_TUNE: "0"
+          SPEEDTEST: "0"
+          WARP_ENABLE: "1"
+          WARP_HEALTH_INTERVAL: "10"
+          WARP_HEALTH_FAILURES: "2"
+        run: |
+          set -euo pipefail
+
+          bash start.sh > /tmp/start.log 2>&1 &
+          START_PID=$!
+          for i in $(seq 1 180); do
+            if [ -f .npm/config.json ] && grep -q "原始订阅地址" /tmp/start.log; then break; fi
+            if ! kill -0 "$START_PID" 2>/dev/null; then
+              echo "start.sh exited early"; cat /tmp/start.log; exit 1
+            fi
+            sleep 1
+          done
+          cat /tmp/start.log
+
+          # WARP must actually be up for this job to mean anything
+          grep -q "WARP 出口       : 已启用" /tmp/start.log || { echo "WARP not enabled"; exit 1; }
+          grep -q "\[WARP\] 已就绪" /tmp/start.log || { echo "usque not ready"; exit 1; }
+          test -s .npm/usque-config.json || { echo "usque config missing"; exit 1; }
+
+          # subscription carries exactly two hy2 nodes, second named WARP-HY2
+          SUB=$(cat .subpath)
+          LOCAL="http://127.0.0.1:3000/${SUB}"
+          for i in $(seq 1 30); do
+            CODE=$(curl -s --max-time 2 -o /tmp/sub.txt -w '%{http_code}' "$LOCAL" || true)
+            [ "$CODE" = "200" ] && break
+            sleep 1
+          done
+          [ "$CODE" = "200" ] || { echo "subscription returned $CODE"; exit 1; }
+          [ "$(grep -c '^hysteria2://' /tmp/sub.txt)" = "2" ] || { echo "expected 2 nodes"; cat /tmp/sub.txt; exit 1; }
+          grep -q '#WARP-HY2' /tmp/sub.txt || { echo "WARP node missing"; exit 1; }
+
+          # sing-box: warp user routed to the socks outbound
+          python3 - <<'PY'
+          import json
+          cfg = json.load(open('.npm/config.json'))
+          ib = cfg['inbounds'][0]
+          names = [u.get('name') for u in ib['users']]
+          assert 'direct' in names and 'warp' in names, names
+          route = cfg.get('route') or {}
+          rules = route.get('rules') or []
+          assert any(r.get('auth_user') == ['warp'] and r.get('outbound') == 'warp-out' for r in rules), rules
+          out = {o['tag']: o for o in cfg['outbounds']}
+          assert out['warp-out']['type'] == 'socks', out
+          assert out['warp-out']['server'] == '127.0.0.1', out
+          print('route config ok')
+          PY
+
+          # real egress through WARP: usque SOCKS must return a Cloudflare trace
+          WARP_PORT=$(cat .npm/warp-port)
+          TRACE=$(curl -fsS --noproxy '' --connect-timeout 5 --max-time 20 \
+            -x "socks5://127.0.0.1:${WARP_PORT}" https://cloudflare.com/cdn-cgi/trace || true)
+          echo "$TRACE" | head -5
+          echo "$TRACE" | grep -q '^warp=' || { echo "trace missing warp flag"; exit 1; }
+
+          # watchdog: kill usque, expect it to come back with a new pid
+          OLD_PID=$(cat .npm/warp-pid)
+          kill -KILL "$OLD_PID" || true
+          for i in $(seq 1 60); do
+            NEW_PID=$(cat .npm/warp-pid 2>/dev/null || true)
+            if [ -n "$NEW_PID" ] && [ "$NEW_PID" != "$OLD_PID" ] && kill -0 "$NEW_PID" 2>/dev/null; then
+              echo "usque restarted: $OLD_PID -> $NEW_PID"
+              break
+            fi
+            sleep 1
+          done
+          [ -n "${NEW_PID:-}" ] && [ "$NEW_PID" != "$OLD_PID" ] || { echo "watchdog did not restart usque"; tail -20 /tmp/start.log; exit 1; }
+
+          kill -TERM "$START_PID"; wait "$START_PID" || true
+
   docker:
     name: Docker build
     runs-on: ubuntu-latest
