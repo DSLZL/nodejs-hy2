@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  syntax:
+    name: Syntax checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shell syntax
+        run: |
+          bash -n start.sh
+          bash -n install.sh
+
+      - name: Node syntax
+        run: node --check index.js
+
+      - name: Python syntax
+        run: python3 -m py_compile main.py
+
+      - name: package.json is valid
+        run: node -e "JSON.parse(require('fs').readFileSync('package.json','utf8'))"
+
+  smoke:
+    name: Smoke test (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [node, python-fallback]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run start.sh and verify endpoints
+        env:
+          UUID: 11111111-2222-3333-4444-555555555555
+          HY2_PORT: "3000"
+        run: |
+          set -euo pipefail
+
+          if [ "${{ matrix.mode }}" = "python-fallback" ]; then
+            # Build a PATH of system binaries that deliberately omits node.
+            # Runners keep node in /usr/local/bin or the toolcache; every other
+            # tool start.sh needs lives in the base system dirs and is symlinked.
+            SHIM=$(mktemp -d)
+            for dir in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+              for f in "$dir"/*; do
+                name=$(basename "$f")
+                [ "$name" = "node" ] && continue
+                [ -x "$f" ] && ln -sf "$f" "$SHIM/$name" 2>/dev/null || true
+              done
+            done
+            export PATH="$SHIM"
+            if command -v node >/dev/null 2>&1; then
+              echo "node must be absent for the fallback test"; exit 1
+            fi
+            command -v python3 >/dev/null || { echo "python3 missing from shim"; exit 1; }
+            command -v curl >/dev/null || { echo "curl missing from shim"; exit 1; }
+          fi
+
+          bash start.sh > /tmp/start.log 2>&1 &
+          START_PID=$!
+
+          for i in $(seq 1 90); do
+            if [ -f .subpath ] && grep -q "Http订阅地址" /tmp/start.log; then break; fi
+            if ! kill -0 "$START_PID" 2>/dev/null; then
+              echo "start.sh exited early"; cat /tmp/start.log; exit 1
+            fi
+            sleep 1
+          done
+          cat /tmp/start.log
+
+          SUB=$(cat .subpath)
+          URL=$(grep -oE "http://[^ ]+/${SUB}" /tmp/start.log | head -1)
+          [ -n "$URL" ] || { echo "subscription URL not printed"; exit 1; }
+          PORT=$(echo "$URL" | sed -E 's|http://[^:]+:([0-9]+)/.*|\1|')
+
+          if [ "${{ matrix.mode }}" = "python-fallback" ]; then
+            grep -q "Node.js 缺失" /tmp/start.log
+          fi
+
+          # exact path returns the subscription
+          CODE=$(curl -s -o /tmp/sub.txt -w '%{http_code}' "$URL")
+          [ "$CODE" = "200" ] || { echo "exact path returned $CODE"; exit 1; }
+
+          # only Hysteria2, no Tuic / VLESS
+          [ "$(grep -c '^hysteria2://' /tmp/sub.txt)" = "1" ] || { echo "unexpected node count"; cat /tmp/sub.txt; exit 1; }
+          ! grep -qiE 'vless|tuic' /tmp/sub.txt
+
+          # other paths are 404
+          for p in "/sub" "/x${SUB}" "/${SUB}/extra"; do
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}${p}")
+            [ "$CODE" = "404" ] || { echo "$p returned $CODE"; exit 1; }
+          done
+
+          # Hysteria2 inbound is listening on UDP
+          sudo "$(command -v ss)" -lun | grep -q ":${PORT} " || { echo "no UDP listener on $PORT"; exit 1; }
+
+          # graceful shutdown leaves no orphans
+          kill -TERM "$START_PID"
+          wait "$START_PID" || true
+          sleep 1
+          if ps aux | grep -F "${PWD}/.npm/sb" | grep -v grep >/dev/null; then
+            echo "sing-box still running after SIGTERM"; exit 1
+          fi
+
+  docker:
+    name: Docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
