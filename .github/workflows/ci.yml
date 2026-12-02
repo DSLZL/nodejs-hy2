@@ -83,13 +83,16 @@ jobs:
           URL=$(grep -oE "http://[^ ]+/${SUB}" /tmp/start.log | head -1)
           [ -n "$URL" ] || { echo "subscription URL not printed"; exit 1; }
           PORT=$(echo "$URL" | sed -E 's|http://[^:]+:([0-9]+)/.*|\1|')
+          # the printed URL uses the runner's NAT egress IP, unreachable from the
+          # runner itself; probe the same path on loopback instead
+          LOCAL_URL="http://127.0.0.1:${PORT}/${SUB}"
 
           if [ "${{ matrix.mode }}" = "python-fallback" ]; then
             grep -q "Node.js 缺失" /tmp/start.log
           fi
 
           # exact path returns the subscription
-          CODE=$(curl -s -o /tmp/sub.txt -w '%{http_code}' "$URL")
+          CODE=$(curl -s --max-time 10 -o /tmp/sub.txt -w '%{http_code}' "$LOCAL_URL")
           [ "$CODE" = "200" ] || { echo "exact path returned $CODE"; exit 1; }
 
           # only Hysteria2, no Tuic / VLESS
@@ -98,7 +101,7 @@ jobs:
 
           # other paths are 404
           for p in "/sub" "/x${SUB}" "/${SUB}/extra"; do
-            CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}${p}")
+            CODE=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}${p}")
             [ "$CODE" = "404" ] || { echo "$p returned $CODE"; exit 1; }
           done
 
