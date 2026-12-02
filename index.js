@@ -59,21 +59,29 @@ try {
         fs.chmodSync('start.sh', 0o755);
     }
 
-    // 3. 启动脚本
+    // 3. 启动脚本，实时转发输出与退出信号
     console.log('Starting start.sh...');
-    // 使用 spawn 而不是 execSync 以便实时输出日志流，并处理信号
     const child = spawn('bash', ['start.sh'], { stdio: 'inherit' });
 
-    child.on('close', (code) => {
-        console.log(`Child process exited with code ${code}`);
-        process.exit(code);
+    const forward = (signal) => {
+        if (child.exitCode === null && child.signalCode === null) {
+            child.kill(signal);
+        }
+    };
+    process.on('SIGTERM', () => forward('SIGTERM'));
+    process.on('SIGINT', () => forward('SIGINT'));
+
+    child.on('close', (code, signal) => {
+        console.log(`Child process exited with code ${code}${signal ? ` (signal ${signal})` : ''}`);
+        process.exit(code === null ? 1 : code);
     });
 
     child.on('error', (err) => {
         console.error('Failed to start subprocess:', err);
         // 如果 bash 还是找不到，尝试直接 sh (可能会报错语法，但也比没反应好)
         console.log('Fallback: attempting to run with sh...');
-        spawn('sh', ['start.sh'], { stdio: 'inherit' });
+        const fallback = spawn('sh', ['start.sh'], { stdio: 'inherit' });
+        fallback.on('close', (code) => process.exit(code === null ? 1 : code));
     });
 
 } catch (err) {

@@ -42,14 +42,14 @@ install_dependencies() {
 # 2. 安装 Node.js (如果不存在)
 install_node() {
     echo -e "${YELLOW}[2/5] 正在检查 Node.js 环境...${PLAIN}"
-    
+
     if command -v node >/dev/null 2>&1; then
         echo -e "${GREEN}Node.js 已安装: $(node -v)${PLAIN}"
         return
     fi
-    
+
     echo -e "${YELLOW}正在安装 Node.js...${PLAIN}"
-    
+
     if command -v apk >/dev/null 2>&1; then
         apk add nodejs npm
     elif command -v apt-get >/dev/null 2>&1; then
@@ -69,9 +69,18 @@ install_node() {
 # 3. 下载并解压代码
 download_code() {
     local WORK_DIR="/root/nodejs-hy2"
-    
+
     echo -e "${YELLOW}[3/5] 正在下载项目代码...${PLAIN}"
-    
+
+    # 如果目录存在且是 git 仓库，更新而不是覆盖（保留 .subpath 与 .npm）
+    if [ -d "$WORK_DIR/.git" ]; then
+        echo -e "${YELLOW}检测到已有安装，正在更新...${PLAIN}"
+        git -C "$WORK_DIR" pull --ff-only
+        cd "$WORK_DIR"
+        chmod +x start.sh
+        return
+    fi
+
     # 如果目录存在，先备份
     if [ -d "$WORK_DIR" ]; then
         echo -e "${YELLOW}检测到目录 $WORK_DIR 已存在，正在备份...${PLAIN}"
@@ -82,11 +91,11 @@ download_code() {
     
     # 尝试使用 git clone (如果有 git)
     if command -v git >/dev/null 2>&1; then
-        git clone https://github.com/XCQ0607/nodejs-hy2.git "$WORK_DIR"
+        git clone https://github.com/DSLZL/nodejs-hy2.git "$WORK_DIR"
     else
         # 使用 wget 下载 zip 包
         echo -e "正在使用 wget 下载..."
-        if ! wget -O /tmp/nodejs-hy2.zip https://github.com/XCQ0607/nodejs-hy2/archive/refs/heads/main.zip; then
+        if ! wget -O /tmp/nodejs-hy2.zip https://github.com/DSLZL/nodejs-hy2/archive/refs/heads/main.zip; then
             echo -e "${RED}下载失败，请检查网络连接${PLAIN}"
             exit 1
         fi

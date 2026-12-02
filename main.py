@@ -1,4 +1,5 @@
 import os
+import signal
 import subprocess
 import sys
 import shutil
@@ -72,18 +73,26 @@ def main():
 
         # 3. Start the project
         print(f">>> [Python Runtime] Starting project via {script_file}...")
-        
+
         # Use subprocess.Popen to stream output in real-time
         # In case bash is missing but sh works (for very minimal environments)
         shell_cmd = "bash" if command_exists("bash") else "sh"
-        
+
         process = subprocess.Popen(
             [shell_cmd, script_file],
             stdout=sys.stdout,
             stderr=sys.stderr,
             universal_newlines=True
         )
-        
+
+        # Forward termination signals so the child (and its sing-box) exits with us
+        def forward(signum, _frame):
+            if process.poll() is None:
+                process.terminate()
+
+        signal.signal(signal.SIGTERM, forward)
+        signal.signal(signal.SIGINT, forward)
+
         # Wait for the process to finish
         exit_code = process.wait()
         print(f">>> [Python Runtime] Project exited with code {exit_code}")

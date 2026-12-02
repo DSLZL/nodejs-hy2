@@ -20,7 +20,7 @@ jobs:
       - name: Create Node.js Package
         run: |
           mkdir nodejs-deploy
-          cp index.js startup.js start.sh package.json .env.template install.sh Dockerfile README.md README_EN.md nodejs-deploy/
+          cp index.js start.sh package.json .env.template install.sh Dockerfile README.md README_EN.md nodejs-deploy/
           zip -r nodejs-deploy.zip nodejs-deploy/
 
       - name: Create Python Package

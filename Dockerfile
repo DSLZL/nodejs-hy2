@@ -2,7 +2,7 @@
 FROM node:lts-slim
 
 
-LABEL org.opencontainers.image.source=https://github.com/XCQ0607/nodejs-hy2
+LABEL org.opencontainers.image.source=https://github.com/DSLZL/nodejs-hy2
 LABEL org.opencontainers.image.description="nodejs hy2 docker image"
 LABEL org.opencontainers.image.licenses=MIT
 
@@ -15,13 +15,13 @@ WORKDIR /app
 # bash: 运行 start.sh
 # openssl: 生成自签名证书
 # ca-certificates: 确保 HTTPS 请求正常
-# procps: 提供 ps 等命令 (可选，便于调试)
-# iproute2: 某些网络检测可能需要
+# tar: 解压 sing-box 发布包
 RUN apt-get update && apt-get install -y \
     curl \
     bash \
     openssl \
     ca-certificates \
+    tar \
     && rm -rf /var/lib/apt/lists/*
 
 # 复制当前目录下的所有文件到容器中
@@ -31,15 +31,11 @@ COPY . .
 RUN chmod +x start.sh
 
 # 暴露端口
-# 3000: UDP (Hy2/Tuic) 和 TCP (HTTP Subscription)
-# 3001: TCP (内部 VLESS-WS，通常仅本地使用，但如果需要也可暴露)
-EXPOSE 3000/tcp 3000/udp 3001/tcp
+# 3000: UDP (Hy2) 和 TCP (HTTP Subscription)
+EXPOSE 3000/tcp 3000/udp
 
 # 定义环境变量默认值 (也可以在运行时通过 -e 覆盖)
-ENV SUB_PATH=sub \
-    UDP_TYPE=hy2 \
-    HY2_PORT=3000 \
-    ARGO_PORT=3001
+ENV HY2_PORT=3000
 
 # 启动命令
 CMD ["./start.sh"]

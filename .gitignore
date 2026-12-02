@@ -1,6 +1,13 @@
+__pycache__/
+.codegraph/
+openspec/
+
 # Environment variables
 .env
 .env.*
 *.env
 .env-copy
 .env.bak
+.subpath
+
+CLAUDE.md
