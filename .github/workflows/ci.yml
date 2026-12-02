@@ -94,9 +94,14 @@ jobs:
             grep -q "Node.js 缺失" /tmp/start.log
           fi
 
-          # exact path returns the subscription
-          CODE=$(curl -s --max-time 10 -o /tmp/sub.txt -w '%{http_code}' "$LOCAL_URL")
-          [ "$CODE" = "200" ] || { echo "exact path returned $CODE"; exit 1; }
+          # the HTTP server logs "订阅服务已启动" before it actually listens;
+          # poll loopback until it answers (set -e would abort on a failed curl)
+          for i in $(seq 1 30); do
+            CODE=$(curl -s --max-time 2 -o /tmp/sub.txt -w '%{http_code}' "$LOCAL_URL" || true)
+            [ "$CODE" = "200" ] && break
+            sleep 1
+          done
+          [ "$CODE" = "200" ] || { echo "exact path returned $CODE"; cat /tmp/start.log; exit 1; }
 
           # only Hysteria2, no Tuic / VLESS
           [ "$(grep -c '^hysteria2://' /tmp/sub.txt)" = "1" ] || { echo "unexpected node count"; cat /tmp/sub.txt; exit 1; }

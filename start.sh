@@ -181,6 +181,7 @@ speedtest_mbps() {
     read -r bytes t < <(curl -s -o /dev/null --max-time 15 \
         -w '%{size_download} %{time_total}' \
         https://speed.cloudflare.com/__down?bytes=10000000 2>/dev/null || echo "0 0")
+    # time_total 是小数 (如 1.105141)，不能用整数比较
     awk -v b="${bytes:-0}" -v t="${t:-0}" 'BEGIN { if (t > 0 && b > 0) printf "%d\n", b*8/t/1000000 }'
 }
 
@@ -217,7 +218,8 @@ resolve_bandwidth() {
     t=$(curl -s -o /dev/null --max-time 20 -w '%{time_total}' -X POST \
         --data-binary "@${payload}" https://speed.cloudflare.com/__up 2>/dev/null || echo 0)
     rm -f "$payload"
-    if [ "${down:-0}" -gt 0 ] && [ "${t:-0}" -gt 0 ]; then
+    # 用 awk 做浮点判断，避免 "[: 1.105141: integer expression expected"
+    if awk -v d="${down:-0}" -v t="${t:-0}" 'BEGIN { exit !(d > 0 && t > 0) }'; then
         up=$(awk -v t="$t" 'BEGIN { printf "%d", 5000000*8/t/1000000 }')
         # 0.9 安全系数
         UP_MBPS=$((up * 9 / 10)); DOWN_MBPS=$((down * 9 / 10))
