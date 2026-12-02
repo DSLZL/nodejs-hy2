@@ -88,6 +88,7 @@ The script loads `.env` from the current directory or reads system environment v
 | `DIRECT_NODE_NAME` / `WARP_NODE_NAME` | `HY2` / `WARP-HY2` | Node names in the subscription. |
 | `USQUE_VERSION` / `USQUE_MIRROR` | `4.2.1` / (empty) | usque version or a zip mirror URL. |
 | `WARP_HEALTH_INTERVAL` / `WARP_HEALTH_FAILURES` | `30` / `3` | Health-check interval and failure threshold before restarting usque. |
+| `WARP_CONFIG` | (empty) | Reuse an existing usque config file and skip registration. |
 
 Removed variables: `UDP_TYPE`, `ARGO_TOKEN`, `ARGO_DOMAIN`, `CFIP`, `ARGO_PORT`. They are ignored with a log notice.
 

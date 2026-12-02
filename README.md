@@ -89,6 +89,7 @@ chmod +x start.sh
 | `DIRECT_NODE_NAME` / `WARP_NODE_NAME` | `HY2` / `WARP-HY2` | 订阅里的节点名称。 |
 | `USQUE_VERSION` / `USQUE_MIRROR` | `4.2.1` / (空) | usque 版本，或覆盖下载地址（zip 镜像）。 |
 | `WARP_HEALTH_INTERVAL` / `WARP_HEALTH_FAILURES` | `30` / `3` | 健康检查间隔秒数与连续失败次数，超限自动重启 usque。 |
+| `WARP_CONFIG` | (空) | 复用已有 usque 配置文件，跳过注册。 |
 
 已移除的变量：`UDP_TYPE`、`ARGO_TOKEN`、`ARGO_DOMAIN`、`CFIP`、`ARGO_PORT`。设置后会被忽略并在日志中提示。
 

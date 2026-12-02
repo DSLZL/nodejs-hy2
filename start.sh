@@ -63,6 +63,7 @@ USQUE_VERSION="${USQUE_VERSION:-4.2.1}"
 USQUE_MIRROR="${USQUE_MIRROR:-}"         # 覆盖 usque 下载地址 (zip)
 WARP_HEALTH_INTERVAL="${WARP_HEALTH_INTERVAL:-30}"
 WARP_HEALTH_FAILURES="${WARP_HEALTH_FAILURES:-3}"
+WARP_CONFIG_SRC="${WARP_CONFIG:-}"        # 复用已有 usque 配置（可选）
 
 # ================== WARP 出口 (usque l4-socks) ==================
 WARP_PID=""
@@ -98,11 +99,19 @@ start_warp() {
         return 0
     fi
 
+    # 复用外部已有的 usque 配置
+    if [ -n "$WARP_CONFIG_SRC" ] && [ -s "$WARP_CONFIG_SRC" ] && [ ! -s "$USQUE_CONFIG" ]; then
+        cp "$WARP_CONFIG_SRC" "$USQUE_CONFIG"
+        echo "[WARP] 复用 WARP_CONFIG 提供的凭证"
+    fi
+
     # 首次注册 (凭证持久化在 .npm/usque-config.json)
     if [ ! -s "$USQUE_CONFIG" ]; then
         echo "[WARP] 首次注册 WARP 设备..."
-        if ! NO_PROXY= "$USQUE_FILE" register -c "$USQUE_CONFIG" -n "nodejs-hy2" >/dev/null 2>&1; then
-            echo "[WARP] 注册失败 (可能被限流)，仅提供直连节点"
+        if ! NO_PROXY= "$USQUE_FILE" register -c "$USQUE_CONFIG" -n "nodejs-hy2" \
+            > "${FILE_PATH}/warp-register.log" 2>&1; then
+            echo "[WARP] 注册失败，仅提供直连节点。usque 输出："
+            tail -n 5 "${FILE_PATH}/warp-register.log" | sed 's/^/[WARP]   /'
             return 0
         fi
     fi
