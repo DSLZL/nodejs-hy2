@@ -108,7 +108,8 @@ start_warp() {
     # 首次注册 (凭证持久化在 .npm/usque-config.json)
     if [ ! -s "$USQUE_CONFIG" ]; then
         echo "[WARP] 首次注册 WARP 设备..."
-        if ! NO_PROXY= "$USQUE_FILE" register -c "$USQUE_CONFIG" -n "nodejs-hy2" \
+        # --accept-tos 跳过交互式 ToS 确认（无 TTY 时必填）
+        if ! NO_PROXY= "$USQUE_FILE" register -c "$USQUE_CONFIG" -n "nodejs-hy2" --accept-tos \
             > "${FILE_PATH}/warp-register.log" 2>&1; then
             echo "[WARP] 注册失败，仅提供直连节点。usque 输出："
             tail -n 5 "${FILE_PATH}/warp-register.log" | sed 's/^/[WARP]   /'
