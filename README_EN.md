@@ -85,10 +85,12 @@ The script loads `.env` from the current directory or reads system environment v
 | `CERT_PATH` / `KEY_PATH` | (empty) | Real certificate and key paths; disables the self-signed cert. |
 | `WARP_ENABLE` | `1` | Start the WARP second egress (usque MASQUE); the subscription adds a WARP node. |
 | `WARP_PORT` | (auto) | Local SOCKS port for WARP, auto-picked from 1080. |
+| `WARP_MODE` | `auto` | `auto` starts l4-socks (QUIC/UDP) and falls back to `socks --http2` (TCP+TLS) after repeated health-check failures — useful on PaaS that block UDP egress. Force `l4-socks` or `http2` if needed. |
 | `DIRECT_NODE_NAME` / `WARP_NODE_NAME` | `HY2` / `WARP-HY2` | Node names in the subscription. |
 | `USQUE_VERSION` / `USQUE_MIRROR` | `4.2.1` / (empty) | usque version or a zip mirror URL. |
 | `WARP_HEALTH_INTERVAL` / `WARP_HEALTH_FAILURES` | `30` / `3` | Health-check interval and failure threshold before restarting usque. |
 | `WARP_CONFIG` | (empty) | Reuse an existing usque config file and skip registration. |
+| `AUTO_UPDATE` | `0` | Set to `1` to check the latest release on start and update automatically when deployed from a release zip (git deployments are skipped). At most one check per 12 hours. |
 
 Removed variables: `UDP_TYPE`, `ARGO_TOKEN`, `ARGO_DOMAIN`, `CFIP`, `ARGO_PORT`. They are ignored with a log notice.
 
@@ -105,10 +107,11 @@ Removed variables: `UDP_TYPE`, `ARGO_TOKEN`, `ARGO_DOMAIN`, `CFIP`, `ARGO_PORT`.
 
 A second Hysteria2 node routed through Cloudflare WARP is started by default (same port, separate password):
 
-- Uses [usque](https://github.com/Diniboy1123/usque) `l4-socks`, matching MicroWARP's MASQUE path; no root, no Docker.
+- Uses [usque](https://github.com/Diniboy1123/usque): `l4-socks` (QUIC/UDP, matching MicroWARP's MASQUE path) by default; with `WARP_MODE=auto` it falls back to `socks --http2` (TCP+TLS only) after repeated health-check failures, e.g. when the PaaS blocks UDP egress. No root, no Docker.
 - sing-box routes by Hysteria2 user: the `warp` user goes through the local SOCKS egress, everything else is direct.
 - usque registers once and persists `.npm/usque-config.json`; keep it to avoid re-registration rate limits.
 - Health check: every `WARP_HEALTH_INTERVAL` seconds it fetches Cloudflare trace through SOCKS; after `WARP_HEALTH_FAILURES` consecutive failures, or if the process exits, usque is restarted automatically.
+- On health-check failure a diagnosis is logged: whether the usque process exited, SOCKS is not listening, the host itself cannot reach the internet, or the WARP/QUIC egress is blocked — so process issues and node connectivity issues are distinguishable.
 - Disable with `WARP_ENABLE=0`; the subscription then only has the direct node.
 - If registration fails (rate limit/network), the service degrades to direct-only instead of failing.
 
@@ -135,6 +138,16 @@ Both respond only on their exact paths; anything else returns 404.
 The subscription path is randomly generated — an unguessable URL. This prevents casual enumeration but is **not authentication**: the path can leak via logs, sharing, or client configs. For stronger access control, add authentication or source-IP restrictions at a reverse proxy.
 
 The subscription endpoint only answers its exact path `/<SUB_PATH>`; all other paths return 404.
+
+## Auto-update
+
+Zip deployments from Releases (PaaS / container) can enable auto-update with `AUTO_UPDATE=1` in the config:
+
+- Reads the local `VERSION` and compares it with the latest tag from the GitHub API; at most one check per 12 hours to avoid rate limits.
+- On a newer version it downloads the matching `nodejs-deploy.zip` / `python-deploy.zip`, overwrites only the source files (`start.sh`, `index.js`, `main.py`, …) and restarts in place.
+- `.npm/` (UUID, certificate, usque config, subscription path), `.subpath` and `.env` are preserved — clients keep the same subscription URL.
+- git clone deployments are not auto-updated (use `git pull`); disabled by default (`AUTO_UPDATE=0`).
+- If the network or download fails, the current version keeps running and startup is not blocked.
 
 ## Upgrading from Older Versions
 

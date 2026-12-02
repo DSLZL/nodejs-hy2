@@ -19,15 +19,18 @@ jobs:
 
       - name: Create Node.js Package
         run: |
+          # VERSION 是运行期自更新比较的版本号，与 release tag 一致
+          echo "${{ github.event.inputs.release_version }}" | sed 's/^v//' > VERSION
           mkdir nodejs-deploy
-          cp index.js start.sh package.json .env.template install.sh Dockerfile README.md README_EN.md nodejs-deploy/
+          cp index.js start.sh package.json VERSION .env.template install.sh Dockerfile README.md README_EN.md nodejs-deploy/
           chmod +x nodejs-deploy/start.sh nodejs-deploy/install.sh
           zip -r nodejs-deploy.zip nodejs-deploy/
 
       - name: Create Python Package
         run: |
+          echo "${{ github.event.inputs.release_version }}" | sed 's/^v//' > VERSION
           mkdir python-deploy
-          cp main.py start.sh requirements.txt runtime.txt Procfile .env.template Dockerfile README.md README_EN.md python-deploy/
+          cp main.py start.sh package.json VERSION requirements.txt runtime.txt Procfile .env.template Dockerfile README.md README_EN.md python-deploy/
           chmod +x python-deploy/start.sh
           zip -r python-deploy.zip python-deploy/
 
@@ -41,7 +44,9 @@ jobs:
           done
           unzip -l nodejs-deploy.zip | grep -q "index.js"
           unzip -l nodejs-deploy.zip | grep -q "install.sh"
+          unzip -l nodejs-deploy.zip | grep -q "VERSION"
           unzip -l python-deploy.zip | grep -q "main.py"
+          unzip -l python-deploy.zip | grep -q "VERSION"
           unzip -l python-deploy.zip | grep -q "Procfile"
 
       - name: Upload Artifacts

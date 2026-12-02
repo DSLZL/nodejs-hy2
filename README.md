@@ -86,10 +86,12 @@ chmod +x start.sh
 | `CERT_PATH` / `KEY_PATH` | (空) | 真实域名证书与私钥路径；配置后不再生成自签证书。                                       |
 | `WARP_ENABLE` | `1` | 启动 WARP 第二出口（usque MASQUE），订阅额外输出一条 WARP 节点。 |
 | `WARP_PORT` | (自动) | WARP 本地 SOCKS 端口，默认从 1080 起自动选空闲端口。 |
+| `WARP_MODE` | `auto` | `auto` 先用 l4-socks (QUIC/UDP)，连续失败后自动降级为 `socks --http2` (TCP+TLS)，适合 UDP 出网被封锁的 PaaS；可强制 `l4-socks` 或 `http2`。 |
 | `DIRECT_NODE_NAME` / `WARP_NODE_NAME` | `HY2` / `WARP-HY2` | 订阅里的节点名称。 |
 | `USQUE_VERSION` / `USQUE_MIRROR` | `4.2.1` / (空) | usque 版本，或覆盖下载地址（zip 镜像）。 |
 | `WARP_HEALTH_INTERVAL` / `WARP_HEALTH_FAILURES` | `30` / `3` | 健康检查间隔秒数与连续失败次数，超限自动重启 usque。 |
 | `WARP_CONFIG` | (空) | 复用已有 usque 配置文件，跳过注册。 |
+| `AUTO_UPDATE` | `0` | 设为 `1` 时，用 Releases 的 zip 包部署会在启动检查最新 release 并自动更新（git 部署跳过）。12 小时内最多检查一次。 |
 
 已移除的变量：`UDP_TYPE`、`ARGO_TOKEN`、`ARGO_DOMAIN`、`CFIP`、`ARGO_PORT`。设置后会被忽略并在日志中提示。
 
@@ -106,10 +108,11 @@ chmod +x start.sh
 
 默认启动一条走 Cloudflare WARP 的 Hysteria2 节点（与直连节点共用同一端口/UUID 域，使用独立密码）：
 
-- 使用 [usque](https://github.com/Diniboy1123/usque) 的 `l4-socks` 模式，与 MicroWARP 的 MASQUE 路径一致；无需 root、无需 Docker。
+- 使用 [usque](https://github.com/Diniboy1123/usque)：默认 `l4-socks`（QUIC/UDP，与 MicroWARP 的 MASQUE 路径一致）；`WARP_MODE=auto` 时若连续健康检查失败（如 PaaS 封 UDP 出网），自动降级为 `socks --http2`（纯 TCP+TLS）。无需 root、无需 Docker。
 - sing-box 按 Hysteria2 用户路由：`warp` 用户走本地 SOCKS 出口，其余直连。
 - usque 首次启动会自动注册并持久化 `.npm/usque-config.json`，不要删除，否则会重复注册触发 Cloudflare 限流。
 - 健康检查：每 `WARP_HEALTH_INTERVAL` 秒经 SOCKS 访问 Cloudflare trace，连续失败 `WARP_HEALTH_FAILURES` 次或进程退出时自动重启 usque（usque 偶发卡死）。
+- 健康检查失败时会打印诊断：区分 usque 进程退出、SOCKS 未监听、本机直连外网失败、还是 WARP 节点/QUIC 出口被阻断，便于排查是进程问题还是节点连通问题。
 - 关闭：`WARP_ENABLE=0`，此时订阅只输出直连节点。
 - WARP 注册失败（限流/网络）时自动降级为仅直连节点，不影响服务启动。
 
@@ -136,6 +139,16 @@ chmod +x start.sh
 订阅链接的路径是随机生成的，相当于「不可猜测的 URL」。这能防止被随手枚举，但**不是认证机制**：路径可能通过日志、分享或客户端配置泄露。如需更强的访问控制，请在反向代理层增加认证或限制来源 IP。
 
 订阅接口只响应精确路径 `/<订阅路径>`；其他任何路径返回 404。
+
+## 自动更新
+
+从 Releases 下载的 zip 包部署（PaaS / 容器）可开启自动更新，在配置中设置 `AUTO_UPDATE=1`：
+
+- 读取本地 `VERSION`，与 GitHub API 返回的最新 tag 比较；12 小时内只查一次，避免触发 API 限流。
+- 有新版本时下载对应的 `nodejs-deploy.zip` / `python-deploy.zip`，只覆盖源码文件（`start.sh`、`index.js`、`main.py` 等），随后原地重启。
+- `.npm/`（UUID、证书、usque 配置、订阅路径）、`.subpath`、`.env` 都保留，客户端不需要改订阅。
+- git clone 部署不会自动更新（请用 `git pull`）；默认关闭（`AUTO_UPDATE=0`）。
+- 网络不可用或下载失败时继续用当前版本，不阻塞启动。
 
 ## 从旧版本升级
 
