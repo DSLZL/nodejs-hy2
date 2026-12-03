@@ -304,7 +304,7 @@ jobs:
           # proves the TCP port is mapped) while hy2 must be hidden (no evidence
           # that inbound UDP is mapped).
           rm -rf .npm
-          PUBLIC_IP_OVERRIDE=192.0.2.1 HY2_PORT=3006 WARP_ENABLE=0 bash start.sh > /tmp/start6.log 2>&1 &
+          PUBLIC_IP_OVERRIDE=192.0.2.1 PROBE_INBOUND=auto HY2_PORT=3006 WARP_ENABLE=0 bash start.sh > /tmp/start6.log 2>&1 &
           START6_PID=$!
           for i in $(seq 1 120); do
             [ -f .npm/config.json ] && grep -q "原始订阅地址" /tmp/start6.log && break
