@@ -134,7 +134,7 @@ The outbound probe only proves this host can send packets; it cannot detect plat
 3. If the baseline fails (the platform forbids hairpin, as NAT PaaS like katabump do), decide by the strength of evidence: **TCP stays published** (a client being able to fetch the subscription already proves the TCP port is mapped), while **UDP is treated as unmapped and hy2 is hidden** (there is no external evidence for UDP).
 4. The startup log's "inbound self-check" line reports both results and names any protocol hidden.
 
-Override: `PROBE_INBOUND=1` publishes everything, `PROBE_INBOUND=0` publishes no proxy node (troubleshooting). Protocols that fail the self-check stay in the sing-box config (nobody can reach them anyway) and are only omitted from the subscription.
+Override: `PROBE_INBOUND=1` skips the self-check and publishes every protocol the probe passed (troubleshooting), `PROBE_INBOUND=0` publishes no proxy node. Protocols that fail the self-check stay in the sing-box config (nobody can reach them anyway) and are only omitted from the subscription.
 
 ## VLESS Reality Node
 
