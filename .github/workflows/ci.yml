@@ -104,20 +104,31 @@ jobs:
           done
           [ "$CODE" = "200" ] || { echo "exact path returned $CODE"; cat /tmp/start.log; exit 1; }
 
-          # only Hysteria2 nodes, no Tuic / VLESS (WARP disabled in CI)
-          [ "$(grep -c '^hysteria2://' /tmp/sub.txt)" = "1" ] || { echo "unexpected node count"; cat /tmp/sub.txt; exit 1; }
-          ! grep -qiE 'vless|tuic' /tmp/sub.txt
+          # nodes: hy2 (WARP disabled in CI) + vless reality (TCP probe passes on runners)
+          [ "$(grep -c '^hysteria2://' /tmp/sub.txt)" = "1" ] || { echo "unexpected hy2 node count"; cat /tmp/sub.txt; exit 1; }
+          [ "$(grep -c '^vless://' /tmp/sub.txt)" = "1" ] || { echo "expected one vless node"; cat /tmp/sub.txt; exit 1; }
+          ! grep -q '^tuic://' /tmp/sub.txt
+          grep -q 'security=reality' /tmp/sub.txt
+          grep -q 'flow=xtls-rprx-vision' /tmp/sub.txt
+          grep -q 'pbk=' /tmp/sub.txt
+          # both nodes share the same SNI
+          [ "$(grep -o 'sni=[^&#]*' /tmp/sub.txt | sort -u | wc -l)" = "1" ] || { echo "SNI mismatch"; cat /tmp/sub.txt; exit 1; }
 
-          # Clash subscription: valid YAML with a hysteria2 proxy
+          # Clash subscription: valid YAML with both proxies
           curl -s --max-time 10 -o /tmp/clash.yaml -w '%{http_code}' "${LOCAL_URL}/clash" | grep -q "^200$" || { echo "clash subscription failed"; exit 1; }
           python3 - <<'PY'
           import yaml
           cfg = yaml.safe_load(open('/tmp/clash.yaml'))
           proxies = cfg['proxies']
-          assert len(proxies) == 1, proxies
-          p = proxies[0]
-          assert p['type'] == 'hysteria2', p
-          assert p['password'] and p['server'] and p['port'] and p['sni'], p
+          kinds = sorted(p['type'] for p in proxies)
+          assert kinds == ['hysteria2', 'vless'], proxies
+          hy2 = [p for p in proxies if p['type'] == 'hysteria2'][0]
+          assert hy2['password'] and hy2['server'] and hy2['port'] and hy2['sni'], hy2
+          vless = [p for p in proxies if p['type'] == 'vless'][0]
+          assert vless['flow'] == 'xtls-rprx-vision', vless
+          assert vless['client-fingerprint'] == 'chrome', vless
+          assert vless['reality-opts']['public-key'] and vless['reality-opts']['short-id'], vless
+          assert set(p['name'] for p in proxies) <= set(cfg['proxy-groups'][0]['proxies']), cfg['proxy-groups']
           PY
 
           # other paths are 404
@@ -127,14 +138,23 @@ jobs:
           done
 
           # generated config: masquerade on by default, no bandwidth (SPEEDTEST=0),
-          # no ECH with a self-signed cert
+          # no ECH with a self-signed cert; reality inbound has no cert and no ECH
           python3 - <<'PY'
           import json
-          ib = json.load(open('.npm/config.json'))['inbounds'][0]
-          assert ib['type'] == 'hysteria2', ib['type']
+          cfg = json.load(open('.npm/config.json'))
+          by_type = {i['type']: i for i in cfg['inbounds']}
+          assert set(by_type) == {'hysteria2', 'vless'}, list(by_type)
+          ib = by_type['hysteria2']
           assert ib.get('masquerade') == 'https://gateway.icloud.com', ib.get('masquerade')
           assert 'up_mbps' not in ib and 'down_mbps' not in ib, 'bandwidth set while SPEEDTEST=0'
           assert 'ech' not in ib['tls'], 'ECH enabled with self-signed cert'
+          vl = by_type['vless']
+          assert vl['listen'] == '127.0.0.1', vl['listen']
+          assert vl['users'][0]['flow'] == 'xtls-rprx-vision', vl
+          tls = vl['tls']
+          assert tls['reality']['enabled'] is True, tls
+          assert tls['reality']['handshake']['server_port'] == 443, tls['reality']
+          assert 'ech' not in tls and 'certificate_path' not in tls, 'reality must not use cert/ECH'
           PY
 
           # runner is non-root: BBR/sysctl steps must degrade, not abort
@@ -142,6 +162,22 @@ jobs:
 
           # Hysteria2 inbound is listening on UDP
           sudo "$(command -v ss)" -lun | grep -q ":${PORT} " || { echo "no UDP listener on $PORT"; exit 1; }
+
+          # dispatcher: TLS ClientHello on the external port must reach Reality.
+          # Reality mirrors unauthenticated probes to the handshake target, so a
+          # certificate comes back (not a closed connection), and it comes from a
+          # real CA rather than being our self-signed cert (issuer == subject).
+          CERT=$(echo | openssl s_client -connect "127.0.0.1:${PORT}" \
+            -servername gateway.icloud.com -showcerts 2>/dev/null \
+            | openssl x509 -noout -subject -issuer 2>/dev/null || true)
+          echo "handshake cert: ${CERT:-<none>}"
+          [ -n "$CERT" ] || { echo "TLS via dispatcher failed (reality not reachable)"; exit 1; }
+          SUBJ=$(echo "$CERT" | sed -n 's/^subject=//p')
+          ISS=$(echo "$CERT" | sed -n 's/^issuer=//p')
+          [ "$SUBJ" != "$ISS" ] || { echo "self-signed cert presented: TLS not routed to reality"; exit 1; }
+
+          # vless reality inbound listens on a loopback port only
+          sudo "$(command -v ss)" -ltn | grep -qE ":1844[0-9] " || { echo "no reality listener"; exit 1; }
 
           # graceful shutdown leaves no orphans
           kill -TERM "$START_PID"
@@ -162,8 +198,9 @@ jobs:
           done
           python3 - <<'PY'
           import json
-          ib = json.load(open('.npm/config.json'))['inbounds'][0]
-          assert 'masquerade' not in ib, 'masquerade present when disabled'
+          cfg = json.load(open('.npm/config.json'))
+          hy2 = [i for i in cfg['inbounds'] if i['type'] == 'hysteria2'][0]
+          assert 'masquerade' not in hy2, 'masquerade present when disabled'
           PY
           CODE=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1:3001/${KEEP_SUB}")
           [ "$CODE" = "200" ] || { echo "second run subscription returned $CODE"; exit 1; }
@@ -172,6 +209,39 @@ jobs:
           if ps aux | grep -F "${PWD}/.npm/sb" | grep -v grep >/dev/null; then
             echo "sing-box still running after second SIGTERM"; exit 1
           fi
+
+          # UDP-blocked platform: no hysteria2 inbound or node, vless still served
+          rm -rf .npm
+          PROBE_UDP=0 HY2_PORT=3002 WARP_ENABLE=0 bash start.sh > /tmp/start3.log 2>&1 &
+          START3_PID=$!
+          for i in $(seq 1 60); do
+            [ -f .npm/config.json ] && grep -q "原始订阅地址" /tmp/start3.log && break
+            kill -0 "$START3_PID" 2>/dev/null || { echo "third start exited"; cat /tmp/start3.log; exit 1; }
+            sleep 1
+          done
+          python3 - <<'PY'
+          import json
+          cfg = json.load(open('.npm/config.json'))
+          types = [i['type'] for i in cfg['inbounds']]
+          assert types == ['vless'], types
+          PY
+          for i in $(seq 1 30); do
+            CODE=$(curl -s --max-time 2 -o /tmp/sub3.txt -w '%{http_code}' "http://127.0.0.1:3002/${KEEP_SUB}" || true)
+            [ "$CODE" = "200" ] && break
+            sleep 1
+          done
+          [ "$CODE" = "200" ] || { echo "UDP-blocked subscription returned $CODE"; exit 1; }
+          [ "$(grep -c '^hysteria2://' /tmp/sub3.txt)" = "0" ] || { echo "hy2 node present with UDP blocked"; cat /tmp/sub3.txt; exit 1; }
+          [ "$(grep -c '^vless://' /tmp/sub3.txt)" = "1" ] || { echo "expected vless node"; cat /tmp/sub3.txt; exit 1; }
+          curl -s --max-time 10 -o /tmp/clash3.yaml -w '%{http_code}' "http://127.0.0.1:3002/${KEEP_SUB}/clash" | grep -q "^200$" || { echo "UDP-blocked clash failed"; exit 1; }
+          python3 - <<'PY'
+          import yaml
+          cfg = yaml.safe_load(open('/tmp/clash3.yaml'))
+          assert [p['type'] for p in cfg['proxies']] == ['vless'], cfg['proxies']
+          PY
+          sudo "$(command -v ss)" -lun | grep -q ":3002 " && { echo "unexpected UDP listener with UDP blocked"; exit 1; }
+          kill -TERM "$START3_PID"; wait "$START3_PID" || true
+          sleep 1
 
   warp:
     name: WARP egress (real usque)
@@ -222,14 +292,15 @@ jobs:
             sleep 1
           done
           [ "$CODE" = "200" ] || { echo "subscription returned $CODE"; exit 1; }
-          [ "$(grep -c '^hysteria2://' /tmp/sub.txt)" = "2" ] || { echo "expected 2 nodes"; cat /tmp/sub.txt; exit 1; }
+          [ "$(grep -c '^hysteria2://' /tmp/sub.txt)" = "2" ] || { echo "expected 2 hy2 nodes"; cat /tmp/sub.txt; exit 1; }
           grep -q '#WARP-HY2' /tmp/sub.txt || { echo "WARP node missing"; exit 1; }
+          grep -q '^vless://' /tmp/sub.txt || { echo "vless node missing"; exit 1; }
 
           # sing-box: warp user routed to the socks outbound
           python3 - <<'PY'
           import json
           cfg = json.load(open('.npm/config.json'))
-          ib = cfg['inbounds'][0]
+          ib = [i for i in cfg['inbounds'] if i['type'] == 'hysteria2'][0]
           names = [u.get('name') for u in ib['users']]
           assert 'direct' in names and 'warp' in names, names
           route = cfg.get('route') or {}

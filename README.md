@@ -91,6 +91,8 @@ chmod +x start.sh
 | `USQUE_VERSION` / `USQUE_MIRROR` | `4.2.1` / (空) | usque 版本，或覆盖下载地址（zip 镜像）。 |
 | `WARP_HEALTH_INTERVAL` / `WARP_HEALTH_FAILURES` | `30` / `3` | 健康检查间隔秒数与连续失败次数，超限自动重启 usque。 |
 | `WARP_CONFIG` | (空) | 复用已有 usque 配置文件，跳过注册。 |
+| `PROBE_TCP` / `PROBE_UDP` | `auto` | 出站协议探测：`auto` 自动探测，`1` 强制可用，`0` 强制不可用。UDP 不可用时不生成 hy2 与 WARP；TCP 不可用时不生成 VLESS。 |
+| `VLESS_NODE_NAME` | `VLESS-REALITY` | 订阅里 Reality 节点名称。 |
 | `AUTO_UPDATE` | `0` | 设为 `1` 时，用 Releases 的 zip 包部署会在启动检查最新 release 并自动更新（git 部署跳过）。12 小时内最多检查一次。 |
 
 已移除的变量：`UDP_TYPE`、`ARGO_TOKEN`、`ARGO_DOMAIN`、`CFIP`、`ARGO_PORT`。设置后会被忽略并在日志中提示。
@@ -103,6 +105,33 @@ chmod +x start.sh
 - **masquerade**：认证失败时把 HTTP/3 请求反代到 `MASQUERADE_URL`，主动探测看到的是真实网站而不是 404。
 - **SNI**：订阅链接中的 `sni` 与自签证书的 CN 都来自 `SNI`。修改 `SNI` 后请删除 `.npm/cert.pem` 与 `.npm/private.key` 再重启，否则证书与订阅不一致。
 - **ECH**：只有在 `CERT_PATH`/`KEY_PATH` 指向真实域名证书且 `ECH=1` 时启用；自签证书下会跳过并在日志说明。ECH key 由 `sing-box generate ech-keypair` 生成并保存在 `.npm/ech.key`。
+
+## 自动协议探测
+
+启动时并发探测出站网络能力（约 8 秒内完成），只生成可用协议的入站与订阅节点：
+
+| 探测结果 | 生成的入站 | 订阅节点 |
+| :--- | :--- | :--- |
+| TCP + UDP 可用 | Hysteria2 + VLESS Reality | hy2（含 WARP）+ vless |
+| 仅 TCP 可用 | VLESS Reality | 仅 vless |
+| 仅 UDP 可用 | Hysteria2 | 仅 hy2 |
+| 都不可用 | 无 | `# no protocol available` |
+
+- UDP 探测：向 `1.1.1.1:53` / `8.8.8.8:53` 发 DNS 查询，任一返回即视为可用。
+- TCP 探测：请求 `https://www.cloudflare.com/cdn-cgi/trace`。
+- 覆盖：`PROBE_TCP=1` / `PROBE_UDP=0` 可强制结果（`auto` 为默认）。已知限制：出站探测无法发现「UDP 出站通但平台未映射入站 UDP」的情况，此类平台请设 `PROBE_UDP=0`。
+- 探测失败不会中止启动。
+
+## VLESS Reality 节点
+
+TCP 可用时额外生成一个 VLESS + `xtls-rprx-vision` + Reality 入站，**与 Hysteria2 共用同一个对外 TCP 端口**：
+
+- 对外端口由首字节分发器监听：TLS ClientHello（首字节 `0x16`）转到本地 Reality 入站（`127.0.0.1:18443`），其余明文 HTTP 转到订阅服务（`127.0.0.1:18080`）。两者都不直接对外暴露。
+- SNI 与 hy2 共用同一个 `SNI` 配置（默认 `gateway.icloud.com`），Reality 的 `handshake` 指向该域名 443。
+- 未通过认证的探测流量会被 Reality 镜像转发到真实站点，因此探测器看到的是真实证书，而不是自签证书。
+- 密钥对与 short_id 由 `sing-box generate reality-keypair` 生成并持久化在 `.npm/reality.json`，重启复用。
+- **Reality 不支持 ECH**（sing-box 显式拒绝该组合，且 Reality 依赖明文 SNI），ECH 仅作用于 hy2。
+- handshake 目标不可达时（启动时检测），Reality 跳过、订阅不含 vless 节点。
 
 ## WARP 第二出口
 
@@ -121,7 +150,7 @@ chmod +x start.sh
 | 端口/协议            | 用途      | 说明                                      |
 | :------------------- | :-------- | :---------------------------------------- |
 | **3000 (UDP)** | 代理流量  | Hysteria2 的数据通道。                    |
-| **3000 (TCP)** | 订阅服务  | 访问此端口获取节点订阅信息。              |
+| **3000 (TCP)** | 订阅 + VLESS | 首字节分发器：明文 HTTP 取订阅，TLS 走 Reality。 |
 
 ## 订阅格式
 
@@ -149,7 +178,7 @@ Hysteria2 基于 QUIC，**只能走 UDP**，官方文档明确 `transport` 仅�
 
 > 不要用 Hysteria 的 `mimic` 模块解决这个问题：它只是把 UDP 包伪装成 TCP 走在网络上，实际仍是 UDP socket，平台没有 UDP 映射时无效，且需要内核模块和 root。
 
-适用于 TCP-only 平台的替代方案：换用基于 TCP 的协议（VLESS-WS 等）并配合 Cloudflare Tunnel，或换一个支持 UDP 的平台。
+适用于 TCP-only 平台的替代方案：现在会自动降级——TCP-only 平台启动时会跳过 hy2，只提供 VLESS Reality 节点（见「自动协议探测」）。若平台 UDP 出站通但入站未映射，设 `PROBE_UDP=0` 手动降级。
 
 ## 订阅安全说明
 

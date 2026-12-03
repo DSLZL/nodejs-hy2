@@ -3,6 +3,7 @@ set -e
 
 # 退出时清理子进程，避免留下孤儿进程
 cleanup() {
+    [ -n "$DISPATCHER_PID" ] && kill "$DISPATCHER_PID" 2>/dev/null || true
     [ -n "$HTTP_PID" ] && kill "$HTTP_PID" 2>/dev/null || true
     [ -n "$SB_PID" ] && kill "$SB_PID" 2>/dev/null || true
     [ -f "${FILE_PATH:-}/warp-pid" ] && kill "$(cat "$FILE_PATH/warp-pid")" 2>/dev/null || true
@@ -65,6 +66,14 @@ USQUE_MIRROR="${USQUE_MIRROR:-}"         # 覆盖 usque 下载地址 (zip)
 WARP_HEALTH_INTERVAL="${WARP_HEALTH_INTERVAL:-30}"
 WARP_HEALTH_FAILURES="${WARP_HEALTH_FAILURES:-3}"
 WARP_CONFIG_SRC="${WARP_CONFIG:-}"        # 复用已有 usque 配置（可选）
+
+# 5. 协议探测 (启动时判断出站 TCP/UDP 是否可用)
+# auto=自动探测, 1=强制可用, 0=强制不可用
+PROBE_TCP="${PROBE_TCP:-auto}"
+PROBE_UDP="${PROBE_UDP:-auto}"
+
+# 6. VLESS Reality 节点
+VLESS_NODE_NAME="${VLESS_NODE_NAME:-VLESS-REALITY}"
 
 # ================== WARP 出口 (usque l4-socks / socks --http2) ==================
 WARP_PID=""
@@ -198,6 +207,91 @@ stop_warp() {
     fi
 }
 
+# ================== 协议探测 ==================
+# 探测出站 TCP/UDP 可用性，结果决定生成哪些入站与订阅节点
+probe_udp() {
+    # 向公共 DNS 发一条查询，任一响应即视为 UDP 可用
+    local py=""
+    if command -v python3 >/dev/null 2>&1; then py=python3
+    elif command -v python >/dev/null 2>&1; then py=python
+    fi
+    if [ -n "$py" ]; then
+        "$py" - <<'PYEOF' 2>/dev/null
+import socket, sys
+q = b'\xaa\xaa\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01'
+for host in ('1.1.1.1', '8.8.8.8'):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(3)
+    try:
+        s.sendto(q, (host, 53))
+        data, _ = s.recvfrom(512)
+        if len(data) > 12 and data[:2] == q[:2]:
+            sys.exit(0)
+    except Exception:
+        pass
+    finally:
+        s.close()
+sys.exit(1)
+PYEOF
+        return $?
+    fi
+    # 无 Python：用 node 的 dgram
+    if command -v node >/dev/null 2>&1; then
+        node -e '
+const dgram=require("dgram");
+const q=Buffer.from([0xaa,0xaa,1,0,0,1,0,0,0,0,0,0,7,0x65,0x78,0x61,0x6d,0x70,0x6c,0x65,3,0x63,0x6f,0x6d,0,0,1,0,1]);
+const hosts=["1.1.1.1","8.8.8.8"];
+let i=0,done=false;
+function next(){
+  if(i>=hosts.length){process.exit(1);}
+  const sock=dgram.createSocket("udp4");
+  const t=setTimeout(()=>{sock.close();i++;next();},3000);
+  sock.on("message",(m)=>{if(!done&&m.length>12){done=true;clearTimeout(t);sock.close();process.exit(0);}});
+  sock.on("error",()=>{clearTimeout(t);try{sock.close()}catch(e){}i++;next();});
+  sock.send(q,53,hosts[i]);
+}
+next();' 2>/dev/null
+        return $?
+    fi
+    return 1
+}
+
+probe_tcp() {
+    curl -fsS --noproxy '' --max-time 5 -o /dev/null https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null
+}
+
+UDP_OK=0
+TCP_OK=0
+# 探测并行执行，总耗时受最长单项约束
+( probe_tcp; echo "$?" > "${TMPDIR:-/tmp}/hy2-probe-tcp.$$" ) &
+PROBE_TCP_PID=$!
+( probe_udp; echo "$?" > "${TMPDIR:-/tmp}/hy2-probe-udp.$$" ) &
+PROBE_UDP_PID=$!
+wait "$PROBE_TCP_PID" 2>/dev/null || true
+wait "$PROBE_UDP_PID" 2>/dev/null || true
+TCP_RAW=$(cat "${TMPDIR:-/tmp}/hy2-probe-tcp.$$" 2>/dev/null || echo 1)
+UDP_RAW=$(cat "${TMPDIR:-/tmp}/hy2-probe-udp.$$" 2>/dev/null || echo 1)
+rm -f "${TMPDIR:-/tmp}/hy2-probe-tcp.$$" "${TMPDIR:-/tmp}/hy2-probe-udp.$$"
+
+case "$PROBE_TCP" in
+    1) echo "[探测] TCP: 强制可用 (PROBE_TCP)"; TCP_OK=1 ;;
+    0) echo "[探测] TCP: 强制不可用 (PROBE_TCP)"; TCP_OK=0 ;;
+    *) if [ "$TCP_RAW" = "0" ]; then echo "[探测] TCP: 可用"; TCP_OK=1; else echo "[探测] TCP: 不可用"; fi ;;
+esac
+case "$PROBE_UDP" in
+    1) echo "[探测] UDP: 强制可用 (PROBE_UDP)"; UDP_OK=1 ;;
+    0) echo "[探测] UDP: 强制不可用 (PROBE_UDP)"; UDP_OK=0 ;;
+    *) if [ "$UDP_RAW" = "0" ]; then echo "[探测] UDP: 可用"; UDP_OK=1; else echo "[探测] UDP: 不可用"; fi ;;
+esac
+
+if [ "$TCP_OK" = "0" ] && [ "$UDP_OK" = "0" ]; then
+    echo "[探测] TCP 与 UDP 均不可用，将不生成任何代理入站 (订阅仍可访问)"
+elif [ "$UDP_OK" = "0" ]; then
+    echo "[探测] UDP 不可用：跳过 Hysteria2 与 WARP 出口，仅提供 VLESS Reality"
+elif [ "$TCP_OK" = "0" ]; then
+    echo "[探测] TCP 不可用：跳过 VLESS Reality，仅提供 Hysteria2"
+fi
+
 # ================== 端口自动检测 ==================
 # 检查端口是否被占用 (TCP)
 is_port_busy() {
@@ -255,6 +349,11 @@ echo "[端口] 确认 Hy2/Web 端口: $HY2_PORT"
 # WARP SOCKS 端口：默认 1080 起，避开 HY2_PORT
 WARP_SOCKS_PORT="${WARP_PORT:-$(find_available_port 1080 "$HY2_PORT")}"
 export WARP_SOCKS_PORT
+
+# 分发器内部端口：订阅与 Reality 都只监听回环
+SUB_LOCAL_PORT=$(find_available_port 18080)
+REALITY_LOCAL_PORT=$(find_available_port 18443)
+export SUB_LOCAL_PORT REALITY_LOCAL_PORT
 
 # ================== 切换到脚本目录 ==================
 # 自更新用：记录启动前的 ECHO 参数，更新后原样重入
@@ -593,6 +692,55 @@ download_singbox() {
 
 download_singbox
 
+# ================== VLESS Reality 密钥 ==================
+# 仅 TCP 可用时生成；密钥持久化，重启复用
+REALITY_FILE="${FILE_PATH}/reality.json"
+REALITY_PUBKEY=""
+REALITY_SHORT_ID=""
+REALITY_AVAILABLE=0
+
+if [ "$TCP_OK" = "1" ]; then
+    if [ -s "$REALITY_FILE" ]; then
+        REALITY_PRIVKEY=$(sed -nE 's/.*"private_key": *"([^"]+)".*/\1/p' "$REALITY_FILE" | head -1)
+        REALITY_PUBKEY=$(sed -nE 's/.*"public_key": *"([^"]+)".*/\1/p' "$REALITY_FILE" | head -1)
+        REALITY_SHORT_ID=$(sed -nE 's/.*"short_id": *"([^"]+)".*/\1/p' "$REALITY_FILE" | head -1)
+        [ -n "$REALITY_PRIVKEY" ] && [ -n "$REALITY_PUBKEY" ] && [ -n "$REALITY_SHORT_ID" ] \
+            && echo "[Reality] 复用已有密钥"
+    fi
+    if [ -z "${REALITY_PRIVKEY:-}" ] || [ -z "${REALITY_PUBKEY:-}" ] || [ -z "${REALITY_SHORT_ID:-}" ]; then
+        REALITY_KEYPAIR=$("$SB_FILE" generate reality-keypair 2>/dev/null || true)
+        REALITY_PRIVKEY=$(echo "$REALITY_KEYPAIR" | sed -nE 's/^PrivateKey: *([^ ]+).*/\1/p' | head -1)
+        REALITY_PUBKEY=$(echo "$REALITY_KEYPAIR" | sed -nE 's/^PublicKey: *([^ ]+).*/\1/p' | head -1)
+        # short_id: 8 字节 hex
+        if command -v openssl >/dev/null 2>&1; then
+            REALITY_SHORT_ID=$(openssl rand -hex 8)
+        else
+            REALITY_SHORT_ID=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
+        fi
+        if [ -n "$REALITY_PRIVKEY" ] && [ -n "$REALITY_PUBKEY" ]; then
+            printf '{"private_key":"%s","public_key":"%s","short_id":"%s"}\n' \
+                "$REALITY_PRIVKEY" "$REALITY_PUBKEY" "$REALITY_SHORT_ID" > "$REALITY_FILE"
+            echo "[Reality] 已生成密钥并保存"
+        else
+            echo "[Reality] 密钥生成失败，跳过 VLESS 节点"
+            REALITY_PUBKEY=""
+            REALITY_SHORT_ID=""
+        fi
+    fi
+
+    # handshake 目标可达性：不可达时 Reality 每条连接都会失败，不生成节点
+    if [ -n "$REALITY_PUBKEY" ]; then
+        if timeout 5 bash -c "</dev/tcp/${SNI_DOMAIN}/443" 2>/dev/null; then
+            REALITY_AVAILABLE=1
+            echo "[Reality] handshake 目标 ${SNI_DOMAIN}:443 可达"
+        else
+            echo "[Reality] handshake 目标 ${SNI_DOMAIN}:443 不可达，跳过 VLESS 节点"
+        fi
+    fi
+else
+    echo "[Reality] 跳过：TCP 不可用"
+fi
+
 # ================== 证书 (用户提供优先，否则自签并复用) ==================
 CERT_FILE="${FILE_PATH}/cert.pem"
 KEY_FILE="${FILE_PATH}/private.key"
@@ -654,7 +802,12 @@ if [ "$ECH_ENABLE" = "1" ]; then
 fi
 
 # ================== WARP 出口启动 ==================
-start_warp
+# WARP 依赖 UDP 出站，UDP 不可用时整条链没有意义
+if [ "$UDP_OK" = "1" ]; then
+    start_warp
+else
+    echo "[WARP] 跳过：UDP 不可用"
+fi
 
 # 健康检查：usque 会偶发卡死，连续失败 WARP_HEALTH_FAILURES 次后自动重启
 if [ -n "$WARP_PID" ]; then
@@ -696,11 +849,23 @@ fi
 
 # ================== 生成订阅 ==================
 generate_sub() {
-    echo "hysteria2://${UUID}@${PUBLIC_IP}:${HY2_PORT}/?sni=${SNI_DOMAIN}&insecure=1#${DIRECT_NODE_NAME}" > "${FILE_PATH}/sub.txt"
-    if [ -n "$WARP_PID" ]; then
-        echo "hysteria2://${WARP_UUID}@${PUBLIC_IP}:${HY2_PORT}/?sni=${SNI_DOMAIN}&insecure=1#${WARP_NODE_NAME}" >> "${FILE_PATH}/sub.txt"
+    local subfile="${FILE_PATH}/sub.txt"
+    : > "$subfile"
+    if [ "$UDP_OK" = "1" ]; then
+        echo "hysteria2://${UUID}@${PUBLIC_IP}:${HY2_PORT}/?sni=${SNI_DOMAIN}&insecure=1#${DIRECT_NODE_NAME}" >> "$subfile"
+        if [ -n "$WARP_PID" ]; then
+            echo "hysteria2://${WARP_UUID}@${PUBLIC_IP}:${HY2_PORT}/?sni=${SNI_DOMAIN}&insecure=1#${WARP_NODE_NAME}" >> "$subfile"
+        fi
     fi
-    cat > "${FILE_PATH}/clash.yaml" <<CLASHEOF
+    if [ "$REALITY_AVAILABLE" = "1" ]; then
+        echo "vless://${UUID}@${PUBLIC_IP}:${HY2_PORT}?encryption=none&security=reality&sni=${SNI_DOMAIN}&fp=chrome&pbk=${REALITY_PUBKEY}&sid=${REALITY_SHORT_ID}&type=tcp&flow=xtls-rprx-vision#${VLESS_NODE_NAME}" >> "$subfile"
+    fi
+    if [ ! -s "$subfile" ]; then
+        echo "# no protocol available (TCP=${TCP_OK} UDP=${UDP_OK})" > "$subfile"
+    fi
+
+    {
+        cat <<CLASHEOF
 port: 7890
 socks-port: 7891
 allow-lan: true
@@ -708,26 +873,34 @@ mode: rule
 log-level: info
 
 proxies:
-  - name: ${DIRECT_NODE_NAME}
-    type: hysteria2
-    server: ${PUBLIC_IP}
-    port: ${HY2_PORT}
-    password: ${UUID}
-    sni: ${SNI_DOMAIN}
-    skip-cert-verify: true
-$( [ -n "$WARP_PID" ] && printf '  - name: %s\n    type: hysteria2\n    server: %s\n    port: %s\n    password: %s\n    sni: %s\n    skip-cert-verify: true\n' "$WARP_NODE_NAME" "$PUBLIC_IP" "$HY2_PORT" "$WARP_UUID" "$SNI_DOMAIN" )
+CLASHEOF
+        if [ "$UDP_OK" = "1" ]; then
+            printf '  - name: %s\n    type: hysteria2\n    server: %s\n    port: %s\n    password: %s\n    sni: %s\n    skip-cert-verify: true\n' \
+                "$DIRECT_NODE_NAME" "$PUBLIC_IP" "$HY2_PORT" "$UUID" "$SNI_DOMAIN"
+            [ -n "$WARP_PID" ] && printf '  - name: %s\n    type: hysteria2\n    server: %s\n    port: %s\n    password: %s\n    sni: %s\n    skip-cert-verify: true\n' \
+                "$WARP_NODE_NAME" "$PUBLIC_IP" "$HY2_PORT" "$WARP_UUID" "$SNI_DOMAIN"
+        fi
+        if [ "$REALITY_AVAILABLE" = "1" ]; then
+            printf '  - name: %s\n    type: vless\n    server: %s\n    port: %s\n    uuid: %s\n    network: tcp\n    udp: true\n    tls: true\n    flow: xtls-rprx-vision\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n' \
+                "$VLESS_NODE_NAME" "$PUBLIC_IP" "$HY2_PORT" "$UUID" "$SNI_DOMAIN" "$REALITY_PUBKEY" "$REALITY_SHORT_ID"
+        fi
+        cat <<'CLASHEOF'
 
 proxy-groups:
   - name: Proxy
     type: select
     proxies:
-      - ${DIRECT_NODE_NAME}
-$( [ -n "$WARP_PID" ] && echo "      - ${WARP_NODE_NAME}" )
+CLASHEOF
+        [ "$UDP_OK" = "1" ] && echo "      - ${DIRECT_NODE_NAME}"
+        [ "$UDP_OK" = "1" ] && [ -n "$WARP_PID" ] && echo "      - ${WARP_NODE_NAME}"
+        [ "$REALITY_AVAILABLE" = "1" ] && echo "      - ${VLESS_NODE_NAME}"
+        cat <<'CLASHEOF'
       - DIRECT
 
 rules:
   - MATCH,Proxy
 CLASHEOF
+    } > "${FILE_PATH}/clash.yaml"
 }
 
 # ================== HTTP 服务器脚本 ==================
@@ -757,20 +930,65 @@ server.on('error', (e) => {
     }
 });
 
-server.listen(port, '0.0.0.0', () => console.log('HTTP Sub running on port ' + port));
+server.listen(port, '127.0.0.1', () => console.log('HTTP Sub running on 127.0.0.1:' + port));
 JSEOF
 
+# ================== 首字节分发器 ==================
+# 外部 TCP 端口只由分发器监听：
+#   TLS ClientHello (首字节 0x16) -> Reality 入站
+#   其他 (明文 HTTP 订阅请求)     -> 订阅服务
+# 两者都只监听 127.0.0.1 的内部端口
+cat > "${FILE_PATH}/dispatcher.js" <<'DISPJSEOF'
+const net = require('net');
+const LISTEN = parseInt(process.env.DISPATCH_PORT, 10);
+const SUB_PORT = parseInt(process.env.DISPATCH_SUB_PORT, 10);
+const REALITY_PORT = parseInt(process.env.DISPATCH_REALITY_PORT || '0', 10);
+
+const server = net.createServer((client) => {
+    client.setTimeout(5000);
+    client.once('timeout', () => client.destroy());
+    client.once('error', () => {});
+    client.once('data', (buf) => {
+        client.setTimeout(0);
+        client.removeAllListeners('timeout');
+        const isTLS = buf[0] === 0x16;
+        const target = isTLS ? REALITY_PORT : SUB_PORT;
+        if (!target) { client.destroy(); return; }   // Reality 未启用：关闭 TLS 连接
+        const upstream = net.connect(target, '127.0.0.1', () => {
+            upstream.write(buf);
+            client.pipe(upstream);
+            upstream.pipe(client);
+        });
+        upstream.on('error', () => client.destroy());
+        client.on('close', () => upstream.destroy());
+        upstream.on('close', () => client.destroy());
+    });
+});
+
+server.on('error', (e) => {
+    if (e.code === 'EADDRINUSE') console.error('分发端口 ' + LISTEN + ' 被占用 (TCP)');
+    else console.error(e);
+    process.exit(1);
+});
+
+server.listen(LISTEN, '0.0.0.0', () => console.log('Dispatcher running on 0.0.0.0:' + LISTEN));
+DISPJSEOF
+
 # ================== 启动 HTTP 订阅服务 ==================
-echo "[HTTP] 启动订阅服务 (端口 $HY2_PORT)..."
+echo "[HTTP] 启动订阅服务 (内部 127.0.0.1:$SUB_LOCAL_PORT)..."
 
-if command -v node >/dev/null 2>&1; then
-    PORT=$HY2_PORT node "${FILE_PATH}/server.js" &
-    HTTP_PID=$!
-elif command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then
-    # Node.js 缺失，使用 Python 作为回退方案
+NODE_BIN=""
+if command -v node >/dev/null 2>&1; then NODE_BIN=node; fi
+PY_CMD=""
+if [ -z "$NODE_BIN" ] && { command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; }; then
     PY_CMD=$(command -v python3 || command -v python)
-    echo "[HTTP] Node.js 缺失，检测到 Python，使用 Python 启动订阅服务..."
+fi
 
+if [ -n "$NODE_BIN" ]; then
+    PORT=$SUB_LOCAL_PORT $NODE_BIN "${FILE_PATH}/server.js" &
+    HTTP_PID=$!
+elif [ -n "$PY_CMD" ]; then
+    echo "[HTTP] Node.js 缺失，检测到 Python，使用 Python 启动订阅服务..."
     cat > "${FILE_PATH}/server.py" <<PYEOF
 import http.server
 import socketserver
@@ -813,16 +1031,15 @@ class MyHandler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'404 Not Found')
 
-# 允许端口复用
 socketserver.TCPServer.allow_reuse_address = True
 try:
-    with socketserver.TCPServer(("", PORT), MyHandler) as httpd:
-        print(f"Python HTTP Server running on port {PORT}")
+    with socketserver.TCPServer(("127.0.0.1", PORT), MyHandler) as httpd:
+        print(f"Python HTTP Server running on 127.0.0.1:{PORT}")
         httpd.serve_forever()
 except Exception as e:
     print(f"Python HTTP Server failed: {e}")
 PYEOF
-    PORT=$HY2_PORT $PY_CMD "${FILE_PATH}/server.py" &
+    PORT=$SUB_LOCAL_PORT $PY_CMD "${FILE_PATH}/server.py" &
     HTTP_PID=$!
 else
     echo "[错误] 既无 Node.js 也无 Python，无法启动订阅服务"
@@ -832,11 +1049,99 @@ fi
 sleep 1
 # 检查进程是否存活
 if [ "$HTTP_PID" -ne 0 ] && kill -0 $HTTP_PID 2>/dev/null; then
-  echo "[HTTP] 订阅服务已启动"
+  echo "[HTTP] 订阅服务已启动 (内部端口)"
 else
   echo "[错误] HTTP 服务启动失败，请检查端口是否冲突"
 fi
 
+# ================== 启动分发器 (对外 TCP 端口) ==================
+DISPATCHER_REALITY_PORT=0
+[ "$REALITY_AVAILABLE" = "1" ] && DISPATCHER_REALITY_PORT="$REALITY_LOCAL_PORT"
+
+echo "[分发] 启动首字节分发器 (0.0.0.0:$HY2_PORT -> 订阅:$SUB_LOCAL_PORT, Reality:${DISPATCHER_REALITY_PORT:-关闭})..."
+if [ -n "$NODE_BIN" ]; then
+    DISPATCH_PORT=$HY2_PORT DISPATCH_SUB_PORT=$SUB_LOCAL_PORT DISPATCH_REALITY_PORT=$DISPATCHER_REALITY_PORT \
+        $NODE_BIN "${FILE_PATH}/dispatcher.js" &
+    DISPATCHER_PID=$!
+elif [ -n "$PY_CMD" ]; then
+    cat > "${FILE_PATH}/dispatcher.py" <<'DISPEOF'
+import os
+import socket
+import socketserver
+import threading
+
+LISTEN = int(os.environ['DISPATCH_PORT'])
+SUB_PORT = int(os.environ['DISPATCH_SUB_PORT'])
+REALITY_PORT = int(os.environ.get('DISPATCH_REALITY_PORT', '0'))
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            self.request.settimeout(5)
+            head = self.request.recv(1)
+            if not head:
+                return
+            self.request.settimeout(None)
+            target = REALITY_PORT if head[0] == 0x16 else SUB_PORT
+            if not target:
+                return
+            upstream = socket.create_connection(('127.0.0.1', target), 5)
+            upstream.sendall(head)
+
+            def pipe(a, b):
+                try:
+                    while True:
+                        data = a.recv(65536)
+                        if not data:
+                            break
+                        b.sendall(data)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        b.shutdown(socket.SHUT_WR)
+                    except Exception:
+                        pass
+
+            t = threading.Thread(target=pipe, args=(self.request, upstream), daemon=True)
+            t.start()
+            pipe(upstream, self.request)
+            t.join(timeout=30)
+            upstream.close()
+        except Exception:
+            pass
+        finally:
+            try:
+                self.request.close()
+            except Exception:
+                pass
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+if __name__ == '__main__':
+    with Server(('0.0.0.0', LISTEN), Handler) as srv:
+        print('Dispatcher running on 0.0.0.0:%d' % LISTEN)
+        srv.serve_forever()
+DISPEOF
+    DISPATCH_PORT=$HY2_PORT DISPATCH_SUB_PORT=$SUB_LOCAL_PORT DISPATCH_REALITY_PORT=$DISPATCHER_REALITY_PORT \
+        $PY_CMD "${FILE_PATH}/dispatcher.py" &
+    DISPATCHER_PID=$!
+else
+    echo "[错误] 无 Node.js/Python，无法启动分发器"
+    DISPATCHER_PID=0
+fi
+
+sleep 1
+if [ "$DISPATCHER_PID" -ne 0 ] && kill -0 "$DISPATCHER_PID" 2>/dev/null; then
+    echo "[分发] 已启动 (对外端口 $HY2_PORT)"
+else
+    echo "[错误] 分发器启动失败"
+fi
 
 # ================== 生成 sing-box 配置 ==================
 echo "[CONFIG] 生成配置..."
@@ -876,27 +1181,61 @@ if [ -n "$WARP_PID" ]; then
     },'
 fi
 
+# 入站列表：按探测结果条件生成
+INBOUNDS_JSON=""
+if [ "$UDP_OK" = "1" ]; then
+    INBOUNDS_JSON="{
+            \"type\": \"hysteria2\",
+            \"tag\": \"hy2-in\",
+            \"listen\": \"::\",
+            \"listen_port\": ${HY2_PORT},
+${BW_JSON}
+            \"users\": [${HY2_USERS}],
+            ${MASQUERADE_JSON}
+            \"tls\": {
+                \"enabled\": true,
+                \"alpn\": [\"h3\"],
+                ${ECH_JSON}
+                \"certificate_path\": \"${CERT_FILE}\",
+                \"key_path\": \"${KEY_FILE}\"
+            }
+        }"
+fi
+
+if [ "$REALITY_AVAILABLE" = "1" ]; then
+    REALITY_INBOUND="{
+            \"type\": \"vless\",
+            \"tag\": \"vless-reality-in\",
+            \"listen\": \"127.0.0.1\",
+            \"listen_port\": ${REALITY_LOCAL_PORT},
+            \"users\": [{\"uuid\": \"${UUID}\", \"flow\": \"xtls-rprx-vision\"}],
+            \"tls\": {
+                \"enabled\": true,
+                \"server_name\": \"${SNI_DOMAIN}\",
+                \"alpn\": [\"h2\", \"http/1.1\"],
+                \"reality\": {
+                    \"enabled\": true,
+                    \"handshake\": {\"server\": \"${SNI_DOMAIN}\", \"server_port\": 443},
+                    \"private_key\": \"${REALITY_PRIVKEY}\",
+                    \"short_id\": [\"${REALITY_SHORT_ID}\"],
+                    \"max_time_difference\": \"1m\"
+                }
+            }
+        }"
+    if [ -n "$INBOUNDS_JSON" ]; then
+        INBOUNDS_JSON="${INBOUNDS_JSON},
+        ${REALITY_INBOUND}"
+    else
+        INBOUNDS_JSON="$REALITY_INBOUND"
+    fi
+else
+    echo "[Reality] 跳过"
+fi
+
 cat > "${FILE_PATH}/config.json" <<CFGEOF
 {
     "log": {"level": "warn"},
-    "inbounds": [
-        {
-            "type": "hysteria2",
-            "tag": "hy2-in",
-            "listen": "::",
-            "listen_port": ${HY2_PORT},
-${BW_JSON}
-            "users": [${HY2_USERS}],
-            ${MASQUERADE_JSON}
-            "tls": {
-                "enabled": true,
-                "alpn": ["h3"],
-                ${ECH_JSON}
-                "certificate_path": "${CERT_FILE}",
-                "key_path": "${KEY_FILE}"
-            }
-        }
-    ],
+    "inbounds": [${INBOUNDS_JSON}],
     ${ROUTE_JSON}
     "outbounds": [${OUTBOUNDS_JSON}]
 }
@@ -930,7 +1269,9 @@ echo "Clash订阅地址   : $CLASH_URL"
 echo "Http订阅端口    : $HY2_PORT (TCP)"
 echo "UDP服务端口     : $HY2_PORT (UDP) [协议: HY2]"
 echo "订阅路径来源    : $( [ -f "$SUB_PATH_FILE" ] && echo "随机 (保存于 .subpath)" || echo "SUB_PATH 环境变量" )"
+echo "协议探测        : TCP $( [ "$TCP_OK" = "1" ] && echo 可用 || echo 不可用 ) / UDP $( [ "$UDP_OK" = "1" ] && echo 可用 || echo 不可用 )"
 echo "WARP 出口       : $( [ -n "$WARP_PID" ] && echo "已启用 (模式: ${WARP_MODE_ACTIVE}, 127.0.0.1:${WARP_SOCKS_PORT})" || echo "未启用" )"
+echo "VLESS Reality   : $( [ "$REALITY_AVAILABLE" = "1" ] && echo "已启用 (sni=${SNI_DOMAIN})" || echo "未启用" )"
 echo ""
 echo "--- 节点详情 ---"
 echo "UUID            : $UUID"
