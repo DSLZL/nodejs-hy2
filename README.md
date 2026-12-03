@@ -134,6 +134,23 @@ chmod +x start.sh
 
 两个地址都只响应精确路径，其余返回 404。
 
+## 平台要求：必须支持 UDP
+
+Hysteria2 基于 QUIC，**只能走 UDP**，官方文档明确 `transport` 仅支持 `udp`，没有 TCP 传输模式。部署平台必须把代理端口同时映射 TCP 和 UDP：
+
+| 平台 | 结果 |
+| :--- | :--- |
+| KVM VPS / 独立服务器 | ✅ 可用（注意防火墙放行 UDP） |
+| Docker / docker-compose | ✅ 可用，必须同时映射 `-p 3000:3000/tcp` 和 `-p 3000:3000/udp` |
+| 只映射 TCP 的 PaaS（如 katabump） | ❌ hy2 无法工作：订阅能取到（TCP 200），但 QUIC 握手拿不到任何回包 |
+| Fly.io / Railway 等需显式声明 UDP 的平台 | ⚠️ 需在平台配置里确认 UDP 端口已开放 |
+
+判断方法：订阅 URL 能访问但客户端报 `timeout: no recent network activity`，同时 `nc -u <IP> <PORT>` 收不到任何响应 → 平台的 UDP 端口没有映射。
+
+> 不要用 Hysteria 的 `mimic` 模块解决这个问题：它只是把 UDP 包伪装成 TCP 走在网络上，实际仍是 UDP socket，平台没有 UDP 映射时无效，且需要内核模块和 root。
+
+适用于 TCP-only 平台的替代方案：换用基于 TCP 的协议（VLESS-WS 等）并配合 Cloudflare Tunnel，或换一个支持 UDP 的平台。
+
 ## 订阅安全说明
 
 订阅链接的路径是随机生成的，相当于「不可猜测的 URL」。这能防止被随手枚举，但**不是认证机制**：路径可能通过日志、分享或客户端配置泄露。如需更强的访问控制，请在反向代理层增加认证或限制来源 IP。

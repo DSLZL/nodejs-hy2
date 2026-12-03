@@ -133,6 +133,23 @@ The subscription service exposes two formats:
 
 Both respond only on their exact paths; anything else returns 404.
 
+## Platform Requirement: UDP Must Be Open
+
+Hysteria2 is built on QUIC and **only speaks UDP**. The official docs state `transport` supports only `udp`; there is no TCP transport mode. Your platform must map both TCP and UDP on the proxy port:
+
+| Platform | Result |
+| :--- | :--- |
+| KVM VPS / dedicated server | ✅ Works (allow UDP in the firewall) |
+| Docker / docker-compose | ✅ Works, but map both `-p 3000:3000/tcp` and `-p 3000:3000/udp` |
+| TCP-only PaaS (e.g. katabump) | ❌ hy2 cannot work: the subscription loads (TCP 200), but the QUIC handshake gets no reply |
+| Fly.io / Railway and other platforms with explicit UDP declarations | ⚠️ Confirm UDP is actually open in the platform config |
+
+How to tell: the subscription URL loads but the client reports `timeout: no recent network activity`, and `nc -u <IP> <PORT>` receives nothing → the platform does not map UDP.
+
+> Do not try Hysteria's `mimic` module for this: it only disguises UDP packets as TCP on the wire (still a UDP socket underneath), so it cannot help when the platform has no UDP mapping, and it requires a kernel module and root.
+
+Alternative for TCP-only platforms: use a TCP-based protocol (VLESS-WS, etc.) behind Cloudflare Tunnel, or switch to a platform that supports UDP.
+
 ## Subscription Security
 
 The subscription path is randomly generated — an unguessable URL. This prevents casual enumeration but is **not authentication**: the path can leak via logs, sharing, or client configs. For stronger access control, add authentication or source-IP restrictions at a reverse proxy.
