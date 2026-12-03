@@ -71,6 +71,10 @@ WARP_CONFIG_SRC="${WARP_CONFIG:-}"        # 复用已有 usque 配置（可选�
 # auto=自动探测, 1=强制可用, 0=强制不可用
 PROBE_TCP="${PROBE_TCP:-auto}"
 PROBE_UDP="${PROBE_UDP:-auto}"
+# 入站可达性自检 auto=自检(基线不可达时不裁剪), 1=强制全部发布, 0=强制不发布
+PROBE_INBOUND="${PROBE_INBOUND:-auto}"
+# 自检目标地址覆盖：默认用公网 IP；CI/排障时可指向 127.0.0.1 跳过回环判断
+INBOUND_PROBE_IP_CFG="${INBOUND_PROBE_IP:-}"
 
 # 6. VLESS Reality 节点
 VLESS_NODE_NAME="${VLESS_NODE_NAME:-VLESS-REALITY}"
@@ -79,6 +83,7 @@ VLESS_WARP_NODE_NAME="${VLESS_WARP_NODE_NAME:-VLESS-WARP}"
 # ================== WARP 出口 (usque l4-socks / socks --http2) ==================
 WARP_PID=""
 WARP_MODE_ACTIVE=""   # 当前 usque 子命令: l4-socks 或 http2
+WARP_LAUNCHED=0       # 本次启动是否发起过 WARP（成功后置 1，看门狗重启不重置）
 
 download_usque() {
     if [ -x "$USQUE_FILE" ]; then return 0; fi
@@ -161,6 +166,7 @@ start_warp() {
             > "${FILE_PATH}/warp.log" 2>&1 &
     fi
     WARP_PID=$!
+    WARP_LAUNCHED=1
     echo "$WARP_PID" > "${FILE_PATH}/warp-pid"
 
     # 不做启动超时：本地监听立即建立，QUIC 握手在首个连接时才发生，
@@ -270,6 +276,65 @@ probe_tcp() {
     curl -fsS --noproxy '' --max-time 5 -o /dev/null https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null
 }
 
+# ================== 入站自检 ==================
+# 出站探测无法发现「UDP 出站通但平台未映射入站端口」的平台（如 katabump），
+# 这里用 sing-box 自己当客户端，经 公网地址:HY2_PORT 走一遍真实入站链路。
+# 基线（明文 HTTP 订阅）不可达时无法区分「平台不回环」与「端口未映射」，此时不裁剪节点。
+# 自检函数在后台子 shell 运行，只依赖导出的变量
+inbound_base_ok() {
+    local code
+    code=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' \
+        "http://${PUBLIC_IP}:${HY2_PORT}/${SUB_PATH}" 2>/dev/null) || code=""
+    [ "$code" = "200" ]
+}
+probe_inbound_udp() {
+    [ -x "$SB_FILE" ] || return 0   # sing-box 不可用：无法验证，按可用处理
+    cat > "${FILE_PATH}/probe-udp.json" <<PEOF
+{
+  "log": {"level": "error"},
+  "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": ${PROBE_SOCKS_PORT}}],
+  "outbounds": [{"type": "hysteria2", "server": "${INBOUND_PROBE_IP}", "server_port": ${HY2_PORT},
+    "password": "${UUID}", "tls": {"enabled": true, "server_name": "${SNI_DOMAIN}", "insecure": true}}]
+}
+PEOF
+    "$SB_FILE" run -c "${FILE_PATH}/probe-udp.json" >/dev/null 2>&1 &
+    local pid=$! code=""
+    # sing-box 的 socks 入站绑定不可立即使用，等它开始监听；超时视为不可用
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if is_port_busy "$PROBE_SOCKS_PORT"; then break; fi
+        sleep 0.5
+    done
+    code=$(curl -s --max-time 8 --noproxy '' -o /dev/null -w '%{http_code}' \
+        -x "socks5h://127.0.0.1:${PROBE_SOCKS_PORT}" \
+        "http://${INBOUND_PROBE_IP}:${HY2_PORT}/${SUB_PATH}" 2>/dev/null) || true
+    kill "$pid" 2>/dev/null
+    [ "$code" = "200" ]
+}
+probe_inbound_tcp() {
+    [ -x "$SB_FILE" ] || return 0
+    cat > "${FILE_PATH}/probe-tcp.json" <<PEOF
+{
+  "log": {"level": "error"},
+  "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": ${PROBE_SOCKS_PORT}}],
+  "outbounds": [{"type": "vless", "server": "${INBOUND_PROBE_IP}", "server_port": ${HY2_PORT},
+    "uuid": "${UUID}", "flow": "xtls-rprx-vision",
+    "tls": {"enabled": true, "server_name": "${SNI_DOMAIN}", "utls": {"enabled": true, "fingerprint": "chrome"},
+            "reality": {"enabled": true, "public_key": "${REALITY_PUBKEY}", "short_id": "${REALITY_SHORT_ID}"}}}]
+}
+PEOF
+    "$SB_FILE" run -c "${FILE_PATH}/probe-tcp.json" >/dev/null 2>&1 &
+    local pid=$! code=""
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if is_port_busy "$PROBE_SOCKS_PORT"; then break; fi
+        sleep 0.5
+    done
+    code=$(curl -s --max-time 8 --noproxy '' -o /dev/null -w '%{http_code}' \
+        -x "socks5h://127.0.0.1:${PROBE_SOCKS_PORT}" \
+        "http://${INBOUND_PROBE_IP}:${HY2_PORT}/${SUB_PATH}" 2>/dev/null) || true
+    kill "$pid" 2>/dev/null
+    [ "$code" = "200" ]
+}
+
 UDP_OK=0
 TCP_OK=0
 # 探测并行执行，总耗时受最长单项约束
@@ -293,6 +358,13 @@ case "$PROBE_UDP" in
     0) echo "[探测] UDP: 强制不可用 (PROBE_UDP)"; UDP_OK=0 ;;
     *) if [ "$UDP_RAW" = "0" ]; then echo "[探测] UDP: 可用"; UDP_OK=1; else echo "[探测] UDP: 不可用"; fi ;;
 esac
+
+if [ "$PROBE_INBOUND" = "0" ]; then
+    # 强制不发布任何代理节点：入站全部按不可用处理，只保留订阅服务
+    echo "[探测] 入站: 强制不可用 (PROBE_INBOUND)，不发布任何代理节点"
+    TCP_OK=0
+    UDP_OK=0
+fi
 
 if [ "$TCP_OK" = "0" ] && [ "$UDP_OK" = "0" ]; then
     echo "[探测] TCP 与 UDP 均不可用，将不生成任何代理入站 (订阅仍可访问)"
@@ -373,6 +445,7 @@ export FILE_PATH="${PWD}/.npm"
 SUB_PATH_FILE="${PWD}/.subpath"
 
 mkdir -p "$FILE_PATH"
+rm -f "${FILE_PATH}/warp-disabled"   # 上一轮自检的停止标记不跨启动
 USQUE_FILE="${FILE_PATH}/usque"
 USQUE_CONFIG="${FILE_PATH}/usque-config.json"
 WARP_SOCKS_PORT_FILE="${FILE_PATH}/warp-port"
@@ -621,10 +694,23 @@ else
 fi
 
 # ================== 获取公网 IP ==================
-echo "[网络] 获取公网 IP..."
-PUBLIC_IP=$(curl -s --max-time 5 ipv4.ip.sb || curl -s --max-time 5 api.ipify.org || echo "")
-[ -z "$PUBLIC_IP" ] && echo "[错误] 无法获取公网 IP" && exit 1
-echo "[网络] 公网 IP: $PUBLIC_IP"
+# PUBLIC_IP 只用于拼接订阅地址与日志；入站自检实际连接的地址由 INBOUND_PROBE_IP 单独指定
+# PUBLIC_IP_OVERRIDE: 手工指定对外 IP（PaaS 注入的 IP 不可用时，或 CI 复现「不回环」场景）
+if [ -n "${PUBLIC_IP_OVERRIDE:-}" ]; then
+    PUBLIC_IP="$PUBLIC_IP_OVERRIDE"
+    echo "[网络] 使用指定的公网 IP: $PUBLIC_IP"
+else
+    echo "[网络] 获取公网 IP..."
+    PUBLIC_IP=$(curl -s --max-time 5 ipv4.ip.sb || curl -s --max-time 5 api.ipify.org || echo "")
+    [ -z "$PUBLIC_IP" ] && echo "[错误] 无法获取公网 IP" && exit 1
+    echo "[网络] 公网 IP: $PUBLIC_IP"
+fi
+# 本机是否拥有该地址（VPS 的宿主 IP 在网卡上；PaaS 为 NAT 出口 IP，通常不在网卡上）
+local_has_ip() {
+    if command -v ip >/dev/null 2>&1; then ip -o -4 addr show 2>/dev/null | grep -qw "$1" && return 0; fi
+    command -v hostname >/dev/null 2>&1 && hostname -I 2>/dev/null | tr ' ' '\n' | grep -qx "$1" && return 0
+    return 1
+}
 
 # ================== UUID ==================
 gen_uuid() {
@@ -826,6 +912,10 @@ if [ -n "$WARP_PID" ]; then
         fails=0
         while kill -0 "$MAIN_PID" 2>/dev/null; do
             sleep "$WARP_HEALTH_INTERVAL"
+            if [ -f "${FILE_PATH}/warp-disabled" ]; then
+                echo "[WARP] 入站自检无可用节点，看门狗退出"
+                break
+            fi
             if [ -z "$WARP_PID" ] || ! kill -0 "$WARP_PID" 2>/dev/null; then
                 echo "[WARP] usque 已退出，重启..."
                 WARP_PID=""
@@ -861,20 +951,20 @@ fi
 generate_sub() {
     local subfile="${FILE_PATH}/sub.txt"
     : > "$subfile"
-    if [ "$UDP_OK" = "1" ]; then
+    if [ "$PUBLISH_HY2" = "1" ]; then
         echo "hysteria2://${UUID}@${PUBLIC_IP}:${HY2_PORT}/?sni=${SNI_DOMAIN}&insecure=1#${DIRECT_NODE_NAME}" >> "$subfile"
         if [ -n "$WARP_PID" ]; then
             echo "hysteria2://${WARP_UUID}@${PUBLIC_IP}:${HY2_PORT}/?sni=${SNI_DOMAIN}&insecure=1#${WARP_NODE_NAME}" >> "$subfile"
         fi
     fi
-    if [ "$REALITY_AVAILABLE" = "1" ]; then
+    if [ "$PUBLISH_VLESS" = "1" ]; then
         echo "vless://${UUID}@${PUBLIC_IP}:${HY2_PORT}?encryption=none&security=reality&sni=${SNI_DOMAIN}&fp=chrome&pbk=${REALITY_PUBKEY}&sid=${REALITY_SHORT_ID}&type=tcp&flow=xtls-rprx-vision#${VLESS_NODE_NAME}" >> "$subfile"
         if [ -n "$WARP_PID" ]; then
             echo "vless://${WARP_UUID}@${PUBLIC_IP}:${HY2_PORT}?encryption=none&security=reality&sni=${SNI_DOMAIN}&fp=chrome&pbk=${REALITY_PUBKEY}&sid=${REALITY_SHORT_ID}&type=tcp&flow=xtls-rprx-vision#${VLESS_WARP_NODE_NAME}" >> "$subfile"
         fi
     fi
     if [ ! -s "$subfile" ]; then
-        echo "# no protocol available (TCP=${TCP_OK} UDP=${UDP_OK})" > "$subfile"
+        echo "# no protocol available (TCP=${TCP_OK} UDP=${UDP_OK} inbound-tcp=${INBOUND_TCP_OK} inbound-udp=${INBOUND_UDP_OK})" > "$subfile"
     fi
 
     {
@@ -887,13 +977,17 @@ log-level: info
 
 proxies:
 CLASHEOF
-        if [ "$UDP_OK" = "1" ]; then
+        # 无可用节点时 YAML 的 proxies 为空会解析成 null；显式写空列表保证可导入
+        if [ "$PUBLISH_HY2" = "0" ] && [ "$PUBLISH_VLESS" = "0" ]; then
+            echo "  []"
+        fi
+        if [ "$PUBLISH_HY2" = "1" ]; then
             printf '  - name: %s\n    type: hysteria2\n    server: %s\n    port: %s\n    password: %s\n    sni: %s\n    skip-cert-verify: true\n' \
                 "$DIRECT_NODE_NAME" "$PUBLIC_IP" "$HY2_PORT" "$UUID" "$SNI_DOMAIN"
             [ -n "$WARP_PID" ] && printf '  - name: %s\n    type: hysteria2\n    server: %s\n    port: %s\n    password: %s\n    sni: %s\n    skip-cert-verify: true\n' \
                 "$WARP_NODE_NAME" "$PUBLIC_IP" "$HY2_PORT" "$WARP_UUID" "$SNI_DOMAIN"
         fi
-        if [ "$REALITY_AVAILABLE" = "1" ]; then
+        if [ "$PUBLISH_VLESS" = "1" ]; then
             printf '  - name: %s\n    type: vless\n    server: %s\n    port: %s\n    uuid: %s\n    network: tcp\n    udp: true\n    tls: true\n    flow: xtls-rprx-vision\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n' \
                 "$VLESS_NODE_NAME" "$PUBLIC_IP" "$HY2_PORT" "$UUID" "$SNI_DOMAIN" "$REALITY_PUBKEY" "$REALITY_SHORT_ID"
             [ -n "$WARP_PID" ] && printf '  - name: %s\n    type: vless\n    server: %s\n    port: %s\n    uuid: %s\n    network: tcp\n    udp: true\n    tls: true\n    flow: xtls-rprx-vision\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n' \
@@ -906,10 +1000,10 @@ proxy-groups:
     type: select
     proxies:
 CLASHEOF
-        [ "$UDP_OK" = "1" ] && echo "      - ${DIRECT_NODE_NAME}"
-        [ "$UDP_OK" = "1" ] && [ -n "$WARP_PID" ] && echo "      - ${WARP_NODE_NAME}"
-        [ "$REALITY_AVAILABLE" = "1" ] && echo "      - ${VLESS_NODE_NAME}"
-        [ "$REALITY_AVAILABLE" = "1" ] && [ -n "$WARP_PID" ] && echo "      - ${VLESS_WARP_NODE_NAME}"
+        [ "$PUBLISH_HY2" = "1" ] && echo "      - ${DIRECT_NODE_NAME}"
+        [ "$PUBLISH_HY2" = "1" ] && [ -n "$WARP_PID" ] && echo "      - ${WARP_NODE_NAME}"
+        [ "$PUBLISH_VLESS" = "1" ] && echo "      - ${VLESS_NODE_NAME}"
+        [ "$PUBLISH_VLESS" = "1" ] && [ -n "$WARP_PID" ] && echo "      - ${VLESS_WARP_NODE_NAME}"
         cat <<'CLASHEOF'
       - DIRECT
 
@@ -1197,7 +1291,7 @@ if [ -n "$WARP_PID" ]; then
     },'
 fi
 
-# 入站列表：按探测结果条件生成
+# 入站列表：按协议探测结果生成（入站不可达时由自检只影响订阅输出）
 INBOUNDS_JSON=""
 if [ "$UDP_OK" = "1" ]; then
     INBOUNDS_JSON="{
@@ -1277,6 +1371,93 @@ if ! kill -0 $SB_PID 2>/dev/null; then
 fi
 echo "[SING-BOX] 已启动 PID: $SB_PID"
 
+# ================== 入站可达性自检 ==================
+# 基线经公网地址取订阅失败时无法判断是「平台不回环」还是「TCP 未映射」，
+# 此时不裁剪节点、只打日志；基线可达才根据单协议自检结果隐藏不可用节点
+INBOUND_TCP_OK=1
+INBOUND_UDP_OK=1
+INBOUND_PROBED=0   # 1=实际执行过自检（用于状态行区分「可达」与「未检测」）
+INBOUND_PROBE_IP="$INBOUND_PROBE_IP_CFG"
+if [ "$PROBE_INBOUND" = "0" ]; then
+    INBOUND_TCP_OK=0
+    INBOUND_UDP_OK=0
+elif [ "$TCP_OK" = "1" ] || [ "$UDP_OK" = "1" ]; then
+    if [ -n "$INBOUND_PROBE_IP" ]; then
+        echo "[自检] 使用指定自检地址: $INBOUND_PROBE_IP"
+    # 本机拥有公网 IP（VPS/FlareApp）→ 公网地址即自检目标；否则先验证能否回环
+    elif local_has_ip "$PUBLIC_IP" || inbound_base_ok; then
+        INBOUND_PROBE_IP="$PUBLIC_IP"
+    fi
+    if [ -z "$INBOUND_PROBE_IP" ]; then
+        # 平台不回环（katabump 这类 NAT PaaS）时无法实测。按证据强弱分别处理：
+        # 客户端能取到订阅本身就证明 TCP 入站映射存在，故 TCP 继续发布；
+        # UDP 没有任何外部证据，按未映射处理，避免输出连不上的 hy2 节点。
+        INBOUND_TCP_OK=1
+        INBOUND_UDP_OK=0
+        echo "[自检] 公网地址无法回环，无法实测入站链路"
+        echo "[自检] TCP 继续发布 (订阅可达即证明 TCP 端口已映射)；UDP 按未映射处理，不发布 Hysteria2"
+        echo "[自检] 如需强制发布 hy2，设 PROBE_INBOUND=1"
+    else
+        # 自检函数在后台子 shell 运行：导出它们依赖的变量与函数
+        export -f probe_inbound_tcp probe_inbound_udp is_port_busy find_available_port
+        export INBOUND_PROBE_IP SB_FILE FILE_PATH UUID SNI_DOMAIN REALITY_PUBKEY REALITY_SHORT_ID \
+               HY2_PORT SUB_PATH
+        echo "[自检] 经 ${INBOUND_PROBE_IP}:${HY2_PORT} 验证入站链路..."
+        # 自检客户端各用独立高位端口，避开订阅/Reality/WARP 的监听
+        (
+            r=0
+            if [ "$TCP_OK" = "1" ] && [ "$REALITY_AVAILABLE" = "1" ]; then
+                PROBE_SOCKS_PORT=$(find_available_port 19080 2>/dev/null) || PROBE_SOCKS_PORT=19080
+                probe_inbound_tcp && r=1
+            fi
+            echo "$r" > "${FILE_PATH}/.probe-inbound-tcp"
+        ) &
+        pid_tcp=$!
+        (
+            r=0
+            if [ "$UDP_OK" = "1" ]; then
+                PROBE_SOCKS_PORT=$(find_available_port 19180 2>/dev/null) || PROBE_SOCKS_PORT=19180
+                probe_inbound_udp && r=1
+            fi
+            echo "$r" > "${FILE_PATH}/.probe-inbound-udp"
+        ) &
+        pid_udp=$!
+        wait "$pid_tcp" 2>/dev/null || true
+        wait "$pid_udp" 2>/dev/null || true
+        INBOUND_PROBED=1
+        INBOUND_TCP_OK=$(cat "${FILE_PATH}/.probe-inbound-tcp" 2>/dev/null || echo 1)
+        INBOUND_UDP_OK=$(cat "${FILE_PATH}/.probe-inbound-udp" 2>/dev/null || echo 1)
+        rm -f "${FILE_PATH}/.probe-inbound-tcp" "${FILE_PATH}/.probe-inbound-udp" \
+              "${FILE_PATH}/probe-tcp.json" "${FILE_PATH}/probe-udp.json"
+        [ "$UDP_OK" = "1" ] && [ "$INBOUND_UDP_OK" != "1" ] && \
+            echo "[自检] 入站 UDP 不可达：不发布 Hysteria2 节点 (平台未映射入站 UDP)"
+        [ "$TCP_OK" = "1" ] && [ "$INBOUND_TCP_OK" != "1" ] && \
+            echo "[自检] 入站 TCP 不可达：不发布 VLESS Reality 节点"
+    fi
+fi
+
+# 自检为 1 时 PROBE_INBOUND=1 表示强制发布：不必再区分，统一收敛为「发布标志」
+PUBLISH_HY2=0
+[ "$PROBE_INBOUND" != "0" ] && [ "$UDP_OK" = "1" ] && [ "$INBOUND_UDP_OK" = "1" ] && PUBLISH_HY2=1
+PUBLISH_VLESS=0
+[ "$PROBE_INBOUND" != "0" ] && [ "$REALITY_AVAILABLE" = "1" ] && [ "$INBOUND_TCP_OK" = "1" ] && PUBLISH_VLESS=1
+if [ "$PROBE_INBOUND" = "1" ]; then
+    # 强制发布：即使自检失败也输出节点（复用作排障手段）
+    [ "$UDP_OK" = "1" ] && PUBLISH_HY2=1
+    [ "$REALITY_AVAILABLE" = "1" ] && PUBLISH_VLESS=1
+    echo "[自检] 强制发布全部节点 (PROBE_INBOUND=1)"
+fi
+
+# 入站全部被隐藏时 WARP 没有意义（没有节点能用到它）；已知协议不可用时直接退出
+if [ "$PUBLISH_HY2" = "0" ] && [ "$PUBLISH_VLESS" = "0" ]; then
+    if [ "$WARP_LAUNCHED" = "1" ]; then
+        echo "[WARP] 入站不可达，停止 WARP 出口"
+        : > "${FILE_PATH}/warp-disabled"
+        stop_warp
+    fi
+    echo "[自检] 没有可发布的代理节点，订阅只保留说明文本"
+fi
+
 # ================== 生成订阅 ==================
 generate_sub
 SUB_URL="http://${PUBLIC_IP}:${HY2_PORT}/${SUB_PATH}"
@@ -1291,8 +1472,17 @@ echo "Http订阅端口    : $HY2_PORT (TCP)"
 echo "UDP服务端口     : $HY2_PORT (UDP) [协议: HY2]"
 echo "订阅路径来源    : $( [ -f "$SUB_PATH_FILE" ] && echo "随机 (保存于 .subpath)" || echo "SUB_PATH 环境变量" )"
 echo "协议探测        : TCP $( [ "$TCP_OK" = "1" ] && echo 可用 || echo 不可用 ) / UDP $( [ "$UDP_OK" = "1" ] && echo 可用 || echo 不可用 )"
+if [ "$INBOUND_PROBED" = "1" ]; then
+    echo "入站自检        : TCP $( [ "$INBOUND_TCP_OK" = "1" ] && echo 可达 || echo 不可达 ) / UDP $( [ "$INBOUND_UDP_OK" = "1" ] && echo 可达 || echo 不可达 )"
+else
+    case "$PROBE_INBOUND" in
+        0) echo "入站自检        : 已禁用 (PROBE_INBOUND=0)" ;;
+        1) echo "入站自检        : 已跳过 (PROBE_INBOUND=1，强制发布)" ;;
+        *) echo "入站自检        : 未执行 (公网地址无法回环，TCP 按已映射、UDP 按未映射处理)" ;;
+    esac
+fi
 echo "WARP 出口       : $( [ -n "$WARP_PID" ] && echo "已启用 (模式: ${WARP_MODE_ACTIVE}, 127.0.0.1:${WARP_SOCKS_PORT})" || echo "未启用" )"
-echo "VLESS Reality   : $( [ "$REALITY_AVAILABLE" = "1" ] && echo "已启用 (sni=${SNI_DOMAIN})" || echo "未启用" )"
+echo "VLESS Reality   : $( [ "$PUBLISH_VLESS" = "1" ] && echo "已启用 (sni=${SNI_DOMAIN})" || echo "未启用" )"
 echo ""
 echo "--- 节点详情 ---"
 echo "UUID            : $UUID"

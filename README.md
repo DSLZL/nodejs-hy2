@@ -92,6 +92,9 @@ chmod +x start.sh
 | `WARP_HEALTH_INTERVAL` / `WARP_HEALTH_FAILURES` | `30` / `3` | 健康检查间隔秒数与连续失败次数，超限自动重启 usque。 |
 | `WARP_CONFIG` | (空) | 复用已有 usque 配置文件，跳过注册。 |
 | `PROBE_TCP` / `PROBE_UDP` | `auto` | 出站协议探测：`auto` 自动探测，`1` 强制可用，`0` 强制不可用。UDP 不可用时不生成 hy2 与 WARP；TCP 不可用时不生成 VLESS。 |
+| `PROBE_INBOUND` | `auto` | 入站可达性自检：`auto` 用 sing-box 客户端经公网地址实测，失败协议不进订阅；`1` 强制全部发布；`0` 不发布任何代理节点。 |
+| `INBOUND_PROBE_IP` | (空) | 自检目标地址，默认公网 IP。排障时可指定，如 `127.0.0.1`。 |
+| `PUBLIC_IP_OVERRIDE` | (空) | 手工指定对外 IP，覆盖自动探测结果（平台探测失败或需要固定 IP 时）。 |
 | `VLESS_NODE_NAME` | `VLESS-REALITY` | 订阅里 Reality 直连节点名称。 |
 | `VLESS_WARP_NODE_NAME` | `VLESS-WARP` | 订阅里 Reality WARP 节点名称（WARP 可用时）。 |
 | `AUTO_UPDATE` | `0` | 设为 `1` 时，用 Releases 的 zip 包部署会在启动检查最新 release 并自动更新（git 部署跳过）。12 小时内最多检查一次。 |
@@ -120,8 +123,19 @@ chmod +x start.sh
 
 - UDP 探测：向 `1.1.1.1:53` / `8.8.8.8:53` 发 DNS 查询，任一返回即视为可用。
 - TCP 探测：请求 `https://www.cloudflare.com/cdn-cgi/trace`。
-- 覆盖：`PROBE_TCP=1` / `PROBE_UDP=0` 可强制结果（`auto` 为默认）。已知限制：出站探测无法发现「UDP 出站通但平台未映射入站 UDP」的情况，此类平台请设 `PROBE_UDP=0`。
+- 覆盖：`PROBE_TCP=1` / `PROBE_UDP=0` 可强制结果（`auto` 为默认）。
 - 探测失败不会中止启动。
+
+### 入站可达性自检
+
+出站探测只能证明「本机发得出去」，无法发现「UDP 出站通、但平台没有映射入站端口」的平台（katabump 就是这种）。sing-box 启动后，脚本会用 sing-box 自己当客户端，经**公网 IP:端口**把每种协议真实走一遍：
+
+1. 先取一次明文 HTTP 订阅作为基线，确认「公网地址能回到本实例」（VPS 上公网 IP 在本机网卡时直接认为基线可达）。
+2. 基线可达时，分别用 hy2 客户端（UDP）和 Reality 客户端（TCP）经 `公网IP:HY2_PORT` 取订阅；成功的协议才输出节点。
+3. 基线不可达时（平台禁止 hairpin，katabump 这类 NAT PaaS），按证据强弱分别处理：**TCP 继续发布**（客户端能取到订阅本身就证明 TCP 端口已映射），**UDP 按未映射处理、隐藏 hy2**（UDP 没有任何外部证据）。
+4. 启动日志的「入站自检」一行给出结果，失败时明确说明隐藏了哪个协议。
+
+覆盖：`PROBE_INBOUND=1` 强制发布全部节点，`PROBE_INBOUND=0` 不发布任何代理节点（排障用）。自检失败的协议仍会保留在 sing-box 配置里（不可达的平台本来就打不进来），只是不出现在订阅中。
 
 ## VLESS Reality 节点
 
@@ -174,14 +188,14 @@ Hysteria2 基于 QUIC，**只能走 UDP**，官方文档明确 `transport` 仅�
 | :--- | :--- |
 | KVM VPS / 独立服务器 | ✅ 可用（注意防火墙放行 UDP） |
 | Docker / docker-compose | ✅ 可用，必须同时映射 `-p 3000:3000/tcp` 和 `-p 3000:3000/udp` |
-| 只映射 TCP 的 PaaS（如 katabump） | ❌ hy2 无法工作：订阅能取到（TCP 200），但 QUIC 握手拿不到任何回包 |
+| 只映射 TCP 的 PaaS（如 katabump） | ⚠️ hy2 无法工作（QUIC 握手拿不到回包），但入站自检会自动隐藏它，只留 VLESS |
 | Fly.io / Railway 等需显式声明 UDP 的平台 | ⚠️ 需在平台配置里确认 UDP 端口已开放 |
 
 判断方法：订阅 URL 能访问但客户端报 `timeout: no recent network activity`，同时 `nc -u <IP> <PORT>` 收不到任何响应 → 平台的 UDP 端口没有映射。
 
 > 不要用 Hysteria 的 `mimic` 模块解决这个问题：它只是把 UDP 包伪装成 TCP 走在网络上，实际仍是 UDP socket，平台没有 UDP 映射时无效，且需要内核模块和 root。
 
-适用于 TCP-only 平台的替代方案：现在会自动降级——启动时跳过 hy2，只提供 VLESS Reality 节点，且 WARP 出口改走 HTTP/2，所以 VLESS 仍有直连与 WARP 两条（见「自动协议探测」）。若平台 UDP 出站通但入站未映射，设 `PROBE_UDP=0` 手动降级。
+适用于 TCP-only 平台的替代方案：现在会自动降级——启动时跳过 hy2，只提供 VLESS Reality 节点，且 WARP 出口改走 HTTP/2，所以 VLESS 仍有直连与 WARP 两条（见「自动协议探测」）。对于「UDP 出站通但入站未映射」的平台（katabump 就是），入站自检会实测发现 hy2 不可达并把它从订阅里隐藏，不需要手工设置 `PROBE_UDP=0`。
 
 ## 订阅安全说明
 

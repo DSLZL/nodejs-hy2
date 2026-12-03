@@ -48,6 +48,9 @@ jobs:
           SYSCTL_TUNE: "0"
           SPEEDTEST: "0"
           WARP_ENABLE: "0"
+          # 默认自检在 GHA 的 NAT 网络上结果不确定；本 job 固定旧行为，
+          # 自检逻辑由下面的 loopback / 不可达两组场景专门覆盖
+          PROBE_INBOUND: "1"
         run: |
           set -euo pipefail
 
@@ -189,7 +192,7 @@ jobs:
 
           # masquerade can be disabled
           rm -rf .npm; KEEP_SUB=$(cat .subpath)
-          MASQUERADE_URL= HY2_PORT=3001 WARP_ENABLE=0 bash start.sh > /tmp/start2.log 2>&1 &
+          MASQUERADE_URL= HY2_PORT=3001 WARP_ENABLE=0 PROBE_INBOUND=1 bash start.sh > /tmp/start2.log 2>&1 &
           START2_PID=$!
           for i in $(seq 1 60); do
             [ -f .npm/config.json ] && grep -q "原始订阅地址" /tmp/start2.log && break
@@ -212,7 +215,7 @@ jobs:
 
           # UDP-blocked platform: no hysteria2 inbound or node, vless still served
           rm -rf .npm
-          PROBE_UDP=0 HY2_PORT=3002 WARP_ENABLE=0 bash start.sh > /tmp/start3.log 2>&1 &
+          PROBE_UDP=0 PROBE_INBOUND=1 HY2_PORT=3002 WARP_ENABLE=0 bash start.sh > /tmp/start3.log 2>&1 &
           START3_PID=$!
           for i in $(seq 1 60); do
             [ -f .npm/config.json ] && grep -q "原始订阅地址" /tmp/start3.log && break
@@ -243,6 +246,84 @@ jobs:
           kill -TERM "$START3_PID"; wait "$START3_PID" || true
           sleep 1
 
+          # inbound self-check, positive path: point the probe at loopback so the
+          # baseline is reachable; both hy2 and reality must pass and publish.
+          rm -rf .npm
+          PROBE_INBOUND=auto INBOUND_PROBE_IP=127.0.0.1 HY2_PORT=3004 WARP_ENABLE=0 bash start.sh > /tmp/start4.log 2>&1 &
+          START4_PID=$!
+          for i in $(seq 1 90); do
+            [ -f .npm/config.json ] && grep -q "原始订阅地址" /tmp/start4.log && break
+            kill -0 "$START4_PID" 2>/dev/null || { echo "self-check run exited"; cat /tmp/start4.log; exit 1; }
+            sleep 1
+          done
+          grep -q "\[自检\] 经 127.0.0.1:3004 验证入站链路" /tmp/start4.log || { echo "inbound self-check did not run"; cat /tmp/start4.log; exit 1; }
+          grep -q "入站自检        : TCP 可达 / UDP 可达" /tmp/start4.log || { echo "self-check did not mark both reachable"; grep "自检" /tmp/start4.log; exit 1; }
+          SUB4=$(cat .subpath)
+          for i in $(seq 1 30); do
+            CODE=$(curl -s --max-time 2 -o /tmp/sub4.txt -w '%{http_code}' "http://127.0.0.1:3004/${SUB4}" || true)
+            [ "$CODE" = "200" ] && break
+            sleep 1
+          done
+          [ "$CODE" = "200" ] || { echo "self-check subscription returned $CODE"; exit 1; }
+          [ "$(grep -c '^hysteria2://' /tmp/sub4.txt)" = "1" ] || { echo "hy2 hidden despite reachable inbound"; cat /tmp/sub4.txt; exit 1; }
+          [ "$(grep -c '^vless://' /tmp/sub4.txt)" = "1" ] || { echo "vless hidden despite reachable inbound"; cat /tmp/sub4.txt; exit 1; }
+
+          # inbound self-check, negative path: unreachable probe address must hide
+          # both protocols while the subscription stays readable.
+          kill -TERM "$START4_PID"; wait "$START4_PID" || true
+          sleep 1
+          rm -rf .npm
+          PROBE_INBOUND=auto INBOUND_PROBE_IP=192.0.2.1 HY2_PORT=3005 WARP_ENABLE=0 bash start.sh > /tmp/start5.log 2>&1 &
+          START5_PID=$!
+          for i in $(seq 1 90); do
+            [ -f .npm/config.json ] && grep -q "原始订阅地址" /tmp/start5.log && break
+            kill -0 "$START5_PID" 2>/dev/null || { echo "self-check negative run exited"; cat /tmp/start5.log; exit 1; }
+            sleep 1
+          done
+          grep -q "入站自检        : TCP .* / UDP 不可达" /tmp/start5.log || { echo "negative self-check did not mark UDP unreachable"; grep "自检" /tmp/start5.log; exit 1; }
+          SUB5=$(cat .subpath)
+          for i in $(seq 1 30); do
+            CODE=$(curl -s --max-time 2 -o /tmp/sub5.txt -w '%{http_code}' "http://127.0.0.1:3005/${SUB5}" || true)
+            [ "$CODE" = "200" ] && break
+            sleep 1
+          done
+          [ "$CODE" = "200" ] || { echo "negative self-check subscription returned $CODE"; exit 1; }
+          [ "$(grep -c '^hysteria2://' /tmp/sub5.txt)" = "0" ] || { echo "hy2 published despite unreachable inbound"; cat /tmp/sub5.txt; exit 1; }
+          grep -q '^# no protocol available' /tmp/sub5.txt || { echo "missing no-protocol marker"; cat /tmp/sub5.txt; exit 1; }
+          curl -s --max-time 10 -o /tmp/clash5.yaml -w '%{http_code}' "http://127.0.0.1:3005/${SUB5}/clash" | grep -q "^200$" || { echo "negative self-check clash failed"; exit 1; }
+          python3 - <<'PY'
+          import yaml
+          cfg = yaml.safe_load(open('/tmp/clash5.yaml'))
+          assert cfg['proxies'] == [], cfg['proxies']   # empty list, not null
+          PY
+          kill -TERM "$START5_PID"; wait "$START5_PID" || true
+          sleep 1
+
+          # no-hairpin platform (katabump): the public address is unreachable from
+          # inside. TCP must stay published (fetching the subscription already
+          # proves the TCP port is mapped) while hy2 must be hidden (no evidence
+          # that inbound UDP is mapped).
+          rm -rf .npm
+          PUBLIC_IP_OVERRIDE=192.0.2.1 HY2_PORT=3006 WARP_ENABLE=0 bash start.sh > /tmp/start6.log 2>&1 &
+          START6_PID=$!
+          for i in $(seq 1 120); do
+            [ -f .npm/config.json ] && grep -q "原始订阅地址" /tmp/start6.log && break
+            kill -0 "$START6_PID" 2>/dev/null || { echo "no-hairpin run exited"; cat /tmp/start6.log; exit 1; }
+            sleep 1
+          done
+          grep -q "公网地址无法回环" /tmp/start6.log || { echo "no-hairpin fallback not taken"; grep "自检" /tmp/start6.log; exit 1; }
+          SUB6=$(cat .subpath)
+          for i in $(seq 1 30); do
+            CODE=$(curl -s --max-time 2 -o /tmp/sub6.txt -w '%{http_code}' "http://127.0.0.1:3006/${SUB6}" || true)
+            [ "$CODE" = "200" ] && break
+            sleep 1
+          done
+          [ "$CODE" = "200" ] || { echo "no-hairpin subscription returned $CODE"; exit 1; }
+          [ "$(grep -c '^hysteria2://' /tmp/sub6.txt)" = "0" ] || { echo "hy2 published on no-hairpin platform"; cat /tmp/sub6.txt; exit 1; }
+          [ "$(grep -c '^vless://' /tmp/sub6.txt)" = "1" ] || { echo "vless wrongly hidden on no-hairpin platform"; cat /tmp/sub6.txt; exit 1; }
+          kill -TERM "$START6_PID"; wait "$START6_PID" || true
+          sleep 1
+
   warp:
     name: WARP egress (real usque)
     runs-on: ubuntu-latest
@@ -267,7 +348,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          bash start.sh > /tmp/start.log 2>&1 &
+          PROBE_INBOUND=1 bash start.sh > /tmp/start.log 2>&1 &
           START_PID=$!
           for i in $(seq 1 180); do
             if [ -f .npm/config.json ] && grep -q "原始订阅地址" /tmp/start.log; then break; fi
@@ -377,7 +458,7 @@ jobs:
           # UDP-blocked + WARP: usque must start in HTTP/2 mode and yield two
           # vless nodes (direct + warp) with no hy2 at all.
           rm -rf .npm
-          PROBE_UDP=0 HY2_PORT=3003 WARP_HEALTH_INTERVAL=10 WARP_HEALTH_FAILURES=2 \
+          PROBE_UDP=0 PROBE_INBOUND=1 HY2_PORT=3003 WARP_HEALTH_INTERVAL=10 WARP_HEALTH_FAILURES=2 \
             bash start.sh > /tmp/start_h2.log 2>&1 &
           START_H2=$!
           for i in $(seq 1 180); do

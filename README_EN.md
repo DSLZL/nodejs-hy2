@@ -91,6 +91,9 @@ The script loads `.env` from the current directory or reads system environment v
 | `WARP_HEALTH_INTERVAL` / `WARP_HEALTH_FAILURES` | `30` / `3` | Health-check interval and failure threshold before restarting usque. |
 | `WARP_CONFIG` | (empty) | Reuse an existing usque config file and skip registration. |
 | `PROBE_TCP` / `PROBE_UDP` | `auto` | Outbound protocol probe: `auto` detect, `1` force available, `0` force unavailable. No UDP → no hy2/WARP; no TCP → no VLESS. |
+| `PROBE_INBOUND` | `auto` | Inbound reachability self-check: `auto` measures through the public address with sing-box clients and hides failing protocols; `1` publish everything; `0` publish no proxy node. |
+| `INBOUND_PROBE_IP` | (empty) | Self-check target address, defaults to the public IP (e.g. `127.0.0.1` for troubleshooting). |
+| `PUBLIC_IP_OVERRIDE` | (empty) | Manually set the advertised public IP when auto-detection is wrong. |
 | `VLESS_NODE_NAME` | `VLESS-REALITY` | Node name for the direct Reality node. |
 | `VLESS_WARP_NODE_NAME` | `VLESS-WARP` | Node name for the Reality-over-WARP node (when WARP is available). |
 | `AUTO_UPDATE` | `0` | Set to `1` to check the latest release on start and update automatically when deployed from a release zip (git deployments are skipped). At most one check per 12 hours. |
@@ -119,8 +122,19 @@ At startup the script probes outbound network capabilities concurrently (finishe
 
 - UDP probe: DNS query to `1.1.1.1:53` / `8.8.8.8:53`; any reply counts as available.
 - TCP probe: request to `https://www.cloudflare.com/cdn-cgi/trace`.
-- Override with `PROBE_TCP=1` / `PROBE_UDP=0` (`auto` is the default). Known limit: an outbound probe cannot detect "UDP egress works but the platform does not map inbound UDP" — set `PROBE_UDP=0` on such platforms.
+- Override with `PROBE_TCP=1` / `PROBE_UDP=0` (`auto` is the default).
 - A failed probe never aborts startup.
+
+### Inbound Reachability Self-check
+
+The outbound probe only proves this host can send packets; it cannot detect platforms where UDP egress works but inbound UDP is not mapped (katabump does exactly this). Once sing-box is up, the script uses sing-box itself as a client and dials each protocol through the **public IP:port** for real:
+
+1. Fetch the plain-HTTP subscription as a baseline, proving the public address can reach this instance (treated as reachable when the public IP is on a local interface).
+2. With a reachable baseline, a hy2 client (UDP) and a Reality client (TCP) each fetch the subscription through `publicIP:HY2_PORT`; only protocols that succeed are published.
+3. If the baseline fails (the platform forbids hairpin, as NAT PaaS like katabump do), decide by the strength of evidence: **TCP stays published** (a client being able to fetch the subscription already proves the TCP port is mapped), while **UDP is treated as unmapped and hy2 is hidden** (there is no external evidence for UDP).
+4. The startup log's "inbound self-check" line reports both results and names any protocol hidden.
+
+Override: `PROBE_INBOUND=1` publishes everything, `PROBE_INBOUND=0` publishes no proxy node (troubleshooting). Protocols that fail the self-check stay in the sing-box config (nobody can reach them anyway) and are only omitted from the subscription.
 
 ## VLESS Reality Node
 
@@ -173,14 +187,14 @@ Hysteria2 is built on QUIC and **only speaks UDP**. The official docs state `tra
 | :--- | :--- |
 | KVM VPS / dedicated server | ✅ Works (allow UDP in the firewall) |
 | Docker / docker-compose | ✅ Works, but map both `-p 3000:3000/tcp` and `-p 3000:3000/udp` |
-| TCP-only PaaS (e.g. katabump) | ❌ hy2 cannot work: the subscription loads (TCP 200), but the QUIC handshake gets no reply |
+| TCP-only PaaS (e.g. katabump) | ⚠️ hy2 cannot work (QUIC handshake gets no reply), but the inbound self-check hides it and keeps VLESS |
 | Fly.io / Railway and other platforms with explicit UDP declarations | ⚠️ Confirm UDP is actually open in the platform config |
 
 How to tell: the subscription URL loads but the client reports `timeout: no recent network activity`, and `nc -u <IP> <PORT>` receives nothing → the platform does not map UDP.
 
 > Do not try Hysteria's `mimic` module for this: it only disguises UDP packets as TCP on the wire (still a UDP socket underneath), so it cannot help when the platform has no UDP mapping, and it requires a kernel module and root.
 
-TCP-only platforms now degrade automatically: startup skips hy2 and publishes only the VLESS Reality nodes, while the WARP egress switches to HTTP/2 — so both the direct and WARP VLESS nodes remain (see "Automatic Protocol Probe"). If UDP egress works but inbound UDP is not mapped, set `PROBE_UDP=0` to force the downgrade.
+TCP-only platforms now degrade automatically: startup skips hy2 and publishes only the VLESS Reality nodes, while the WARP egress switches to HTTP/2 — so both the direct and WARP VLESS nodes remain (see "Automatic Protocol Probe"). On platforms where UDP egress works but inbound UDP is not mapped (katabump), the inbound self-check detects that hy2 is unreachable and hides it from the subscription, with no need to set `PROBE_UDP=0` by hand.
 
 ## Subscription Security
 
