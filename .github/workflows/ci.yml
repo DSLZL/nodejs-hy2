@@ -295,17 +295,23 @@ jobs:
           [ "$(grep -c '^hysteria2://' /tmp/sub.txt)" = "2" ] || { echo "expected 2 hy2 nodes"; cat /tmp/sub.txt; exit 1; }
           grep -q '#WARP-HY2' /tmp/sub.txt || { echo "WARP node missing"; exit 1; }
           grep -q '^vless://' /tmp/sub.txt || { echo "vless node missing"; exit 1; }
+          grep -q '#VLESS-WARP' /tmp/sub.txt || { echo "VLESS WARP node missing"; cat /tmp/sub.txt; exit 1; }
+          [ "$(grep -c '^vless://' /tmp/sub.txt)" = "2" ] || { echo "expected 2 vless nodes"; cat /tmp/sub.txt; exit 1; }
 
-          # sing-box: warp user routed to the socks outbound
+          # sing-box: both inbounds carry a warp user, routed by the same rule
           python3 - <<'PY'
           import json
           cfg = json.load(open('.npm/config.json'))
-          ib = [i for i in cfg['inbounds'] if i['type'] == 'hysteria2'][0]
-          names = [u.get('name') for u in ib['users']]
-          assert 'direct' in names and 'warp' in names, names
-          route = cfg.get('route') or {}
-          rules = route.get('rules') or []
-          assert any(r.get('auth_user') == ['warp'] and r.get('outbound') == 'warp-out' for r in rules), rules
+          hy2 = [i for i in cfg['inbounds'] if i['type'] == 'hysteria2'][0]
+          vl = [i for i in cfg['inbounds'] if i['type'] == 'vless'][0]
+          assert [u.get('name') for u in hy2['users']].count('warp') == 1, hy2['users']
+          warp_user = [u for u in vl['users'] if u.get('name') == 'warp']
+          assert len(warp_user) == 1, vl['users']
+          assert warp_user[0]['flow'] == 'xtls-rprx-vision', warp_user
+          rules = (cfg.get('route') or {}).get('rules') or []
+          warp_rules = [r for r in rules if r.get('auth_user') == ['warp']]
+          assert len(warp_rules) == 1, rules   # one rule serves both inbounds
+          assert warp_rules[0]['outbound'] == 'warp-out', rules
           out = {o['tag']: o for o in cfg['outbounds']}
           assert out['warp-out']['type'] == 'socks', out
           assert out['warp-out']['server'] == '127.0.0.1', out
@@ -318,6 +324,37 @@ jobs:
             -x "socks5://127.0.0.1:${WARP_PORT}" https://cloudflare.com/cdn-cgi/trace || true)
           echo "$TRACE" | head -5
           echo "$TRACE" | grep -q '^warp=' || { echo "trace missing warp flag"; exit 1; }
+
+          # end-to-end: a real sing-box client connects to the VLESS-WARP node
+          # through the dispatcher and must exit via WARP (proves xtls-rprx-vision
+          # composes with the SOCKS egress).
+          python3 - <<'PY' > /tmp/client.json
+          import json
+          sub = open('/tmp/sub.txt').read()
+          line = [l for l in sub.splitlines() if l.startswith('vless://') and '#VLESS-WARP' in l][0]
+          from urllib.parse import urlparse, parse_qs
+          u = urlparse(line)
+          q = {k: v[0] for k, v in parse_qs(u.query).items()}
+          cfg = {
+            "log": {"level": "warn"},
+            "inbounds": [{"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": 21080}],
+            "outbounds": [{
+              "type": "vless", "tag": "out", "server": u.hostname, "server_port": u.port,
+              "uuid": u.username, "flow": q.get("flow"),
+              "tls": {"enabled": True, "server_name": q["sni"], "utls": {"enabled": True, "fingerprint": "chrome"},
+                      "reality": {"enabled": True, "public_key": q["pbk"], "short_id": q["sid"]}}
+            }]
+          }
+          print(json.dumps(cfg))
+          PY
+          "$(pwd)/.npm/sb" run -c /tmp/client.json > /tmp/client.log 2>&1 &
+          CLIENT_PID=$!
+          sleep 3
+          C_TRACE=$(curl -fsS --noproxy '' --connect-timeout 5 --max-time 20 \
+            -x socks5://127.0.0.1:21080 https://cloudflare.com/cdn-cgi/trace || true)
+          echo "vless-warp trace:"; echo "$C_TRACE" | head -5
+          kill "$CLIENT_PID" 2>/dev/null || true
+          echo "$C_TRACE" | grep -q '^warp=' || { echo "VLESS-WARP did not exit via WARP"; cat /tmp/client.log; exit 1; }
 
           # watchdog: kill usque, expect it to come back with a new pid
           OLD_PID=$(cat .npm/warp-pid)
@@ -333,6 +370,48 @@ jobs:
           [ -n "${NEW_PID:-}" ] && [ "$NEW_PID" != "$OLD_PID" ] || { echo "watchdog did not restart usque"; tail -20 /tmp/start.log; exit 1; }
 
           kill -TERM "$START_PID"; wait "$START_PID" || true
+          sleep 2
+
+          # UDP-blocked + WARP: usque must start in HTTP/2 mode and yield two
+          # vless nodes (direct + warp) with no hy2 at all.
+          rm -rf .npm
+          PROBE_UDP=0 HY2_PORT=3003 WARP_HEALTH_INTERVAL=10 WARP_HEALTH_FAILURES=2 \
+            bash start.sh > /tmp/start_h2.log 2>&1 &
+          START_H2=$!
+          for i in $(seq 1 180); do
+            [ -f .npm/config.json ] && grep -q "原始订阅地址" /tmp/start_h2.log && break
+            kill -0 "$START_H2" 2>/dev/null || { echo "http2 run exited"; cat /tmp/start_h2.log; exit 1; }
+            sleep 1
+          done
+          grep -q "直接使用 TCP/HTTP2 传输" /tmp/start_h2.log || { echo "WARP not in http2 mode"; grep WARP /tmp/start_h2.log; exit 1; }
+          ! grep -q "l4-socks" /tmp/start_h2.log || { echo "QUIC attempted despite UDP blocked"; grep -n "l4-socks" /tmp/start_h2.log; exit 1; }
+          python3 - <<'PY'
+          import json
+          cfg = json.load(open('.npm/config.json'))
+          types = [i['type'] for i in cfg['inbounds']]
+          assert types == ['vless'], types
+          users = [u.get('name') for u in cfg['inbounds'][0]['users']]
+          assert 'warp' in users, users
+          PY
+          SUB_H2=$(cat .subpath)
+          for i in $(seq 1 30); do
+            CODE=$(curl -s --max-time 2 -o /tmp/sub_h2.txt -w '%{http_code}' "http://127.0.0.1:3003/${SUB_H2}" || true)
+            [ "$CODE" = "200" ] && break
+            sleep 1
+          done
+          [ "$CODE" = "200" ] || { echo "http2 subscription returned $CODE"; exit 1; }
+          [ "$(grep -c '^hysteria2://' /tmp/sub_h2.txt)" = "0" ] || { echo "hy2 present with UDP blocked"; cat /tmp/sub_h2.txt; exit 1; }
+          [ "$(grep -c '^vless://' /tmp/sub_h2.txt)" = "2" ] || { echo "expected 2 vless nodes"; cat /tmp/sub_h2.txt; exit 1; }
+          grep -q '#VLESS-WARP' /tmp/sub_h2.txt || { echo "VLESS-WARP missing"; exit 1; }
+
+          # real egress through the http2-mode WARP
+          WARP_PORT_H2=$(cat .npm/warp-port)
+          TRACE_H2=$(curl -fsS --noproxy '' --connect-timeout 5 --max-time 25 \
+            -x "socks5://127.0.0.1:${WARP_PORT_H2}" https://cloudflare.com/cdn-cgi/trace || true)
+          echo "http2 warp trace:"; echo "$TRACE_H2" | head -5
+          echo "$TRACE_H2" | grep -q '^warp=' || { echo "http2 WARP egress failed"; exit 1; }
+
+          kill -TERM "$START_H2"; wait "$START_H2" || true
 
   docker:
     name: Docker build

@@ -92,7 +92,8 @@ chmod +x start.sh
 | `WARP_HEALTH_INTERVAL` / `WARP_HEALTH_FAILURES` | `30` / `3` | 健康检查间隔秒数与连续失败次数，超限自动重启 usque。 |
 | `WARP_CONFIG` | (空) | 复用已有 usque 配置文件，跳过注册。 |
 | `PROBE_TCP` / `PROBE_UDP` | `auto` | 出站协议探测：`auto` 自动探测，`1` 强制可用，`0` 强制不可用。UDP 不可用时不生成 hy2 与 WARP；TCP 不可用时不生成 VLESS。 |
-| `VLESS_NODE_NAME` | `VLESS-REALITY` | 订阅里 Reality 节点名称。 |
+| `VLESS_NODE_NAME` | `VLESS-REALITY` | 订阅里 Reality 直连节点名称。 |
+| `VLESS_WARP_NODE_NAME` | `VLESS-WARP` | 订阅里 Reality WARP 节点名称（WARP 可用时）。 |
 | `AUTO_UPDATE` | `0` | 设为 `1` 时，用 Releases 的 zip 包部署会在启动检查最新 release 并自动更新（git 部署跳过）。12 小时内最多检查一次。 |
 
 已移除的变量：`UDP_TYPE`、`ARGO_TOKEN`、`ARGO_DOMAIN`、`CFIP`、`ARGO_PORT`。设置后会被忽略并在日志中提示。
@@ -112,8 +113,8 @@ chmod +x start.sh
 
 | 探测结果 | 生成的入站 | 订阅节点 |
 | :--- | :--- | :--- |
-| TCP + UDP 可用 | Hysteria2 + VLESS Reality | hy2（含 WARP）+ vless |
-| 仅 TCP 可用 | VLESS Reality | 仅 vless |
+| TCP + UDP 可用 | Hysteria2 + VLESS Reality | hy2（含 WARP）+ vless（直连 + WARP） |
+| 仅 TCP 可用 | VLESS Reality | vless（直连 + WARP，WARP 走 HTTP/2） |
 | 仅 UDP 可用 | Hysteria2 | 仅 hy2 |
 | 都不可用 | 无 | `# no protocol available` |
 
@@ -132,13 +133,15 @@ TCP 可用时额外生成一个 VLESS + `xtls-rprx-vision` + Reality 入站，**
 - 密钥对与 short_id 由 `sing-box generate reality-keypair` 生成并持久化在 `.npm/reality.json`，重启复用。
 - **Reality 不支持 ECH**（sing-box 显式拒绝该组合，且 Reality 依赖明文 SNI），ECH 仅作用于 hy2。
 - handshake 目标不可达时（启动时检测），Reality 跳过、订阅不含 vless 节点。
+- WARP 可用时额外输出一条 `VLESS-WARP` 节点：与直连节点参数相同，仅 UUID 不同（复用 `.npm/warp-uuid.txt`），流量经 WARP 出口。
+- `VLESS_NODE_NAME` / `VLESS_WARP_NODE_NAME` 可自定义两条节点的名称。
 
 ## WARP 第二出口
 
-默认启动一条走 Cloudflare WARP 的 Hysteria2 节点（与直连节点共用同一端口/UUID 域，使用独立密码）：
+默认启动一条走 Cloudflare WARP 的出口，**hy2 与 VLESS 各有一条 WARP 节点**（复用同一个 usque 进程与 SOCKS 端口）：
 
-- 使用 [usque](https://github.com/Diniboy1123/usque)：默认 `l4-socks`（QUIC/UDP，与 MicroWARP 的 MASQUE 路径一致）；`WARP_MODE=auto` 时若连续健康检查失败（如 PaaS 封 UDP 出网），自动降级为 `socks --http2`（纯 TCP+TLS）。无需 root、无需 Docker。
-- sing-box 按 Hysteria2 用户路由：`warp` 用户走本地 SOCKS 出口，其余直连。
+- 使用 [usque](https://github.com/Diniboy1123/usque)：UDP 可用时用 `l4-socks`（QUIC）；UDP 不可用时**直接**用 `socks --http2`（TCP+TLS），因为 WARP 隧道本身支持跑在 TCP 上，所以 TCP-only 平台也能拿到 WARP 出口。无需 root、无需 Docker。
+- sing-box 按用户名路由：两个入站里名为 `warp` 的用户都走本地 SOCKS 出口，其余直连；只配一条 `auth_user: ["warp"]` 规则即同时覆盖两类入站。
 - usque 首次启动会自动注册并持久化 `.npm/usque-config.json`，不要删除，否则会重复注册触发 Cloudflare 限流。
 - 健康检查：每 `WARP_HEALTH_INTERVAL` 秒经 SOCKS 访问 Cloudflare trace，连续失败 `WARP_HEALTH_FAILURES` 次或进程退出时自动重启 usque（usque 偶发卡死）。
 - 健康检查失败时会打印诊断：区分 usque 进程退出、SOCKS 未监听、本机直连外网失败、还是 WARP 节点/QUIC 出口被阻断，便于排查是进程问题还是节点连通问题。
@@ -178,7 +181,7 @@ Hysteria2 基于 QUIC，**只能走 UDP**，官方文档明确 `transport` 仅�
 
 > 不要用 Hysteria 的 `mimic` 模块解决这个问题：它只是把 UDP 包伪装成 TCP 走在网络上，实际仍是 UDP socket，平台没有 UDP 映射时无效，且需要内核模块和 root。
 
-适用于 TCP-only 平台的替代方案：现在会自动降级——TCP-only 平台启动时会跳过 hy2，只提供 VLESS Reality 节点（见「自动协议探测」）。若平台 UDP 出站通但入站未映射，设 `PROBE_UDP=0` 手动降级。
+适用于 TCP-only 平台的替代方案：现在会自动降级——启动时跳过 hy2，只提供 VLESS Reality 节点，且 WARP 出口改走 HTTP/2，所以 VLESS 仍有直连与 WARP 两条（见「自动协议探测」）。若平台 UDP 出站通但入站未映射，设 `PROBE_UDP=0` 手动降级。
 
 ## 订阅安全说明
 

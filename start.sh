@@ -74,6 +74,7 @@ PROBE_UDP="${PROBE_UDP:-auto}"
 
 # 6. VLESS Reality 节点
 VLESS_NODE_NAME="${VLESS_NODE_NAME:-VLESS-REALITY}"
+VLESS_WARP_NODE_NAME="${VLESS_WARP_NODE_NAME:-VLESS-WARP}"
 
 # ================== WARP 出口 (usque l4-socks / socks --http2) ==================
 WARP_PID=""
@@ -132,12 +133,21 @@ start_warp() {
     [ -n "$WARP_SOCKS_PORT" ] || WARP_SOCKS_PORT="${WARP_PORT:-$(find_available_port 1080 "$HY2_PORT")}"
     echo "$WARP_SOCKS_PORT" > "$WARP_SOCKS_PORT_FILE"
 
-    # WARP_MODE: auto 先试 l4-socks (QUIC/UDP)，UDP 被封锁的 PaaS 由健康检查降级到 http2
+    # WARP_MODE: auto 按探测结果直接选传输，避免在已知 UDP 不可用的平台上白等降级。
+    # 已降级过 (WARP_MODE_ACTIVE 非空) 时保持不变，避免看门狗重启后把降级撤销。
     case "$WARP_MODE" in
         l4-socks) WARP_MODE_ACTIVE="l4-socks" ;;
         http2)    WARP_MODE_ACTIVE="http2" ;;
         *)
-            if [ -z "$WARP_MODE_ACTIVE" ]; then WARP_MODE_ACTIVE="l4-socks"; fi
+            if [ -z "$WARP_MODE_ACTIVE" ]; then
+                if [ "$UDP_OK" = "1" ]; then
+                    WARP_MODE_ACTIVE="l4-socks"
+                    echo "[WARP] UDP 可用，使用 QUIC 传输"
+                else
+                    WARP_MODE_ACTIVE="http2"
+                    echo "[WARP] UDP 不可用，直接使用 TCP/HTTP2 传输"
+                fi
+            fi
             ;;
     esac
 
@@ -287,7 +297,7 @@ esac
 if [ "$TCP_OK" = "0" ] && [ "$UDP_OK" = "0" ]; then
     echo "[探测] TCP 与 UDP 均不可用，将不生成任何代理入站 (订阅仍可访问)"
 elif [ "$UDP_OK" = "0" ]; then
-    echo "[探测] UDP 不可用：跳过 Hysteria2 与 WARP 出口，仅提供 VLESS Reality"
+    echo "[探测] UDP 不可用：跳过 Hysteria2，仅提供 VLESS Reality（WARP 改走 HTTP/2）"
 elif [ "$TCP_OK" = "0" ]; then
     echo "[探测] TCP 不可用：跳过 VLESS Reality，仅提供 Hysteria2"
 fi
@@ -802,11 +812,11 @@ if [ "$ECH_ENABLE" = "1" ]; then
 fi
 
 # ================== WARP 出口启动 ==================
-# WARP 依赖 UDP 出站，UDP 不可用时整条链没有意义
-if [ "$UDP_OK" = "1" ]; then
+# WARP 出口：UDP 可用走 QUIC，仅 TCP 可用走 HTTP/2；两者都不可用时跳过
+if [ "$UDP_OK" = "1" ] || [ "$TCP_OK" = "1" ]; then
     start_warp
 else
-    echo "[WARP] 跳过：UDP 不可用"
+    echo "[WARP] 跳过：TCP 与 UDP 均不可用"
 fi
 
 # 健康检查：usque 会偶发卡死，连续失败 WARP_HEALTH_FAILURES 次后自动重启
@@ -859,6 +869,9 @@ generate_sub() {
     fi
     if [ "$REALITY_AVAILABLE" = "1" ]; then
         echo "vless://${UUID}@${PUBLIC_IP}:${HY2_PORT}?encryption=none&security=reality&sni=${SNI_DOMAIN}&fp=chrome&pbk=${REALITY_PUBKEY}&sid=${REALITY_SHORT_ID}&type=tcp&flow=xtls-rprx-vision#${VLESS_NODE_NAME}" >> "$subfile"
+        if [ -n "$WARP_PID" ]; then
+            echo "vless://${WARP_UUID}@${PUBLIC_IP}:${HY2_PORT}?encryption=none&security=reality&sni=${SNI_DOMAIN}&fp=chrome&pbk=${REALITY_PUBKEY}&sid=${REALITY_SHORT_ID}&type=tcp&flow=xtls-rprx-vision#${VLESS_WARP_NODE_NAME}" >> "$subfile"
+        fi
     fi
     if [ ! -s "$subfile" ]; then
         echo "# no protocol available (TCP=${TCP_OK} UDP=${UDP_OK})" > "$subfile"
@@ -883,6 +896,8 @@ CLASHEOF
         if [ "$REALITY_AVAILABLE" = "1" ]; then
             printf '  - name: %s\n    type: vless\n    server: %s\n    port: %s\n    uuid: %s\n    network: tcp\n    udp: true\n    tls: true\n    flow: xtls-rprx-vision\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n' \
                 "$VLESS_NODE_NAME" "$PUBLIC_IP" "$HY2_PORT" "$UUID" "$SNI_DOMAIN" "$REALITY_PUBKEY" "$REALITY_SHORT_ID"
+            [ -n "$WARP_PID" ] && printf '  - name: %s\n    type: vless\n    server: %s\n    port: %s\n    uuid: %s\n    network: tcp\n    udp: true\n    tls: true\n    flow: xtls-rprx-vision\n    servername: %s\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: %s\n      short-id: %s\n' \
+                "$VLESS_WARP_NODE_NAME" "$PUBLIC_IP" "$HY2_PORT" "$WARP_UUID" "$SNI_DOMAIN" "$REALITY_PUBKEY" "$REALITY_SHORT_ID"
         fi
         cat <<'CLASHEOF'
 
@@ -894,6 +909,7 @@ CLASHEOF
         [ "$UDP_OK" = "1" ] && echo "      - ${DIRECT_NODE_NAME}"
         [ "$UDP_OK" = "1" ] && [ -n "$WARP_PID" ] && echo "      - ${WARP_NODE_NAME}"
         [ "$REALITY_AVAILABLE" = "1" ] && echo "      - ${VLESS_NODE_NAME}"
+        [ "$REALITY_AVAILABLE" = "1" ] && [ -n "$WARP_PID" ] && echo "      - ${VLESS_WARP_NODE_NAME}"
         cat <<'CLASHEOF'
       - DIRECT
 
@@ -1203,12 +1219,17 @@ ${BW_JSON}
 fi
 
 if [ "$REALITY_AVAILABLE" = "1" ]; then
+    # WARP 可用时追加上同名 warp 用户，复用 hy2 的那条 auth_user 路由
+    VLESS_USERS="{\"uuid\": \"${UUID}\", \"flow\": \"xtls-rprx-vision\"}"
+    if [ -n "$WARP_PID" ]; then
+        VLESS_USERS="${VLESS_USERS}, {\"name\": \"warp\", \"uuid\": \"${WARP_UUID}\", \"flow\": \"xtls-rprx-vision\"}"
+    fi
     REALITY_INBOUND="{
             \"type\": \"vless\",
             \"tag\": \"vless-reality-in\",
             \"listen\": \"127.0.0.1\",
             \"listen_port\": ${REALITY_LOCAL_PORT},
-            \"users\": [{\"uuid\": \"${UUID}\", \"flow\": \"xtls-rprx-vision\"}],
+            \"users\": [${VLESS_USERS}],
             \"tls\": {
                 \"enabled\": true,
                 \"server_name\": \"${SNI_DOMAIN}\",
