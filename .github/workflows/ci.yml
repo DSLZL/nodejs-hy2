@@ -335,11 +335,13 @@ jobs:
           from urllib.parse import urlparse, parse_qs
           u = urlparse(line)
           q = {k: v[0] for k, v in parse_qs(u.query).items()}
+          # the node advertises the runner's NAT egress IP, which the runner
+          # cannot reach; dial the same service on loopback instead
           cfg = {
             "log": {"level": "warn"},
             "inbounds": [{"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": 21080}],
             "outbounds": [{
-              "type": "vless", "tag": "out", "server": u.hostname, "server_port": u.port,
+              "type": "vless", "tag": "out", "server": "127.0.0.1", "server_port": 3000,
               "uuid": u.username, "flow": q.get("flow"),
               "tls": {"enabled": True, "server_name": q["sni"], "utls": {"enabled": True, "fingerprint": "chrome"},
                       "reality": {"enabled": True, "public_key": q["pbk"], "short_id": q["sid"]}}
