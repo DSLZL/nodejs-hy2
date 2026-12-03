@@ -256,8 +256,8 @@ jobs:
             kill -0 "$START4_PID" 2>/dev/null || { echo "self-check run exited"; cat /tmp/start4.log; exit 1; }
             sleep 1
           done
-          grep -q "\[自检\] 经 127.0.0.1:3004 验证入站链路" /tmp/start4.log || { echo "inbound self-check did not run"; cat /tmp/start4.log; exit 1; }
-          grep -q "入站自检        : TCP 可达 / UDP 可达" /tmp/start4.log || { echo "self-check did not mark both reachable"; grep "自检" /tmp/start4.log; exit 1; }
+          grep -q "\[自检\] 经 127.0.0.1:3004 验证入站链路" /tmp/start4.log || { echo "::error::sc4 did not run: $(grep -E '自检|探测|no protocol|SING-BOX' /tmp/start4.log | head -c 900)"; exit 1; }
+          grep -q "入站自检        : TCP 可达 / UDP 可达" /tmp/start4.log || { echo "::error::sc4 not both reachable: $(grep -E '自检|探测' /tmp/start4.log | head -c 900)"; exit 1; }
           SUB4=$(cat .subpath)
           for i in $(seq 1 30); do
             CODE=$(curl -s --max-time 2 -o /tmp/sub4.txt -w '%{http_code}' "http://127.0.0.1:3004/${SUB4}" || true)
@@ -280,7 +280,7 @@ jobs:
             kill -0 "$START5_PID" 2>/dev/null || { echo "self-check negative run exited"; cat /tmp/start5.log; exit 1; }
             sleep 1
           done
-          grep -q "入站自检        : TCP .* / UDP 不可达" /tmp/start5.log || { echo "negative self-check did not mark UDP unreachable"; grep "自检" /tmp/start5.log; exit 1; }
+          grep -q "入站自检        : TCP .* / UDP 不可达" /tmp/start5.log || { echo "::error::sc5 udp not unreachable: $(grep -E '自检|探测' /tmp/start5.log | head -c 900)"; exit 1; }
           SUB5=$(cat .subpath)
           for i in $(seq 1 30); do
             CODE=$(curl -s --max-time 2 -o /tmp/sub5.txt -w '%{http_code}' "http://127.0.0.1:3005/${SUB5}" || true)
@@ -311,7 +311,7 @@ jobs:
             kill -0 "$START6_PID" 2>/dev/null || { echo "no-hairpin run exited"; cat /tmp/start6.log; exit 1; }
             sleep 1
           done
-          grep -q "公网地址无法回环" /tmp/start6.log || { echo "no-hairpin fallback not taken"; grep "自检" /tmp/start6.log; exit 1; }
+          grep -q "公网地址无法回环" /tmp/start6.log || { echo "::error::sc6 fallback not taken: $(grep -E '自检|探测|网络' /tmp/start6.log | head -c 900)"; exit 1; }
           SUB6=$(cat .subpath)
           for i in $(seq 1 30); do
             CODE=$(curl -s --max-time 2 -o /tmp/sub6.txt -w '%{http_code}' "http://127.0.0.1:3006/${SUB6}" || true)
