@@ -354,7 +354,7 @@ jobs:
           sleep 3
           C_TRACE=$(curl -fsS --noproxy '' --connect-timeout 5 --max-time 20 \
             -x socks5://127.0.0.1:21080 https://cloudflare.com/cdn-cgi/trace || true)
-          echo "vless-warp trace:"; echo "$C_TRACE" | head -8
+          echo "vless-warp trace:"; echo "$C_TRACE"
           kill "$CLIENT_PID" 2>/dev/null || true
           echo "$C_TRACE" | grep -q '^warp=' || { echo "VLESS-WARP did not exit via WARP"; cat /tmp/client.log; exit 1; }
 
@@ -410,7 +410,7 @@ jobs:
           WARP_PORT_H2=$(cat .npm/warp-port)
           TRACE_H2=$(curl -fsS --noproxy '' --connect-timeout 5 --max-time 25 \
             -x "socks5://127.0.0.1:${WARP_PORT_H2}" https://cloudflare.com/cdn-cgi/trace || true)
-          echo "http2 warp trace:"; echo "$TRACE_H2" | head -8
+          echo "http2 warp trace:"; echo "$TRACE_H2"
           echo "$TRACE_H2" | grep -q '^warp=' || { echo "http2 WARP egress failed"; exit 1; }
 
           kill -TERM "$START_H2"; wait "$START_H2" || true
