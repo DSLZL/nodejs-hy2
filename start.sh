@@ -1381,6 +1381,9 @@ INBOUND_PROBE_IP="$INBOUND_PROBE_IP_CFG"
 if [ "$PROBE_INBOUND" = "0" ]; then
     INBOUND_TCP_OK=0
     INBOUND_UDP_OK=0
+elif [ "$PROBE_INBOUND" = "1" ]; then
+    # 强制发布：不需要测量，直接按协议探测结果发布
+    echo "[自检] 已跳过 (PROBE_INBOUND=1，强制发布)"
 elif [ "$TCP_OK" = "1" ] || [ "$UDP_OK" = "1" ]; then
     if [ -n "$INBOUND_PROBE_IP" ]; then
         echo "[自检] 使用指定自检地址: $INBOUND_PROBE_IP"
@@ -1441,12 +1444,6 @@ PUBLISH_HY2=0
 [ "$PROBE_INBOUND" != "0" ] && [ "$UDP_OK" = "1" ] && [ "$INBOUND_UDP_OK" = "1" ] && PUBLISH_HY2=1
 PUBLISH_VLESS=0
 [ "$PROBE_INBOUND" != "0" ] && [ "$REALITY_AVAILABLE" = "1" ] && [ "$INBOUND_TCP_OK" = "1" ] && PUBLISH_VLESS=1
-if [ "$PROBE_INBOUND" = "1" ]; then
-    # 强制发布：即使自检失败也输出节点（复用作排障手段）
-    [ "$UDP_OK" = "1" ] && PUBLISH_HY2=1
-    [ "$REALITY_AVAILABLE" = "1" ] && PUBLISH_VLESS=1
-    echo "[自检] 强制发布全部节点 (PROBE_INBOUND=1)"
-fi
 
 # 入站全部被隐藏时 WARP 没有意义（没有节点能用到它）；已知协议不可用时直接退出
 if [ "$PUBLISH_HY2" = "0" ] && [ "$PUBLISH_VLESS" = "0" ]; then

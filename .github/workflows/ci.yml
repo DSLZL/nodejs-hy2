@@ -324,6 +324,18 @@ jobs:
           kill -TERM "$START6_PID"; wait "$START6_PID" || true
           sleep 1
 
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs-${{ matrix.mode }}
+          path: |
+            /tmp/start*.log
+            /tmp/sub*.txt
+            /tmp/clash*.yaml
+            /tmp/client*.json
+          if-no-files-found: ignore
+
   warp:
     name: WARP egress (real usque)
     runs-on: ubuntu-latest
